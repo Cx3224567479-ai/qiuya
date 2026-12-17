@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import CoreMotion
 import SwiftUI
 
@@ -91,6 +92,11 @@ struct ContentView: View {
         }
         .ignoresSafeArea(.container, edges: .bottom)
         .statusBarHidden(true)
+        // 实体键拍照：Camera Control / 音量下 / 操作按钮走 primary，音量上走 secondary，
+        // 两边都触发同一拍照流程；只在相机已授权运行时启用
+        .hardwareCapture(enabled: camera.isAuthorized && camera.isRunning) {
+            hardwareShutter()
+        }
         .onAppear {
             camera.requestAuthorizationAndStart()
             level.start()
@@ -712,12 +718,41 @@ struct ContentView: View {
         }
     }
 
+    /// 实体键拍照：与屏幕快门同一流程（黑闪震动、等对焦停稳、引闪钩子），
+    /// 不走计时器，按下即拍（原生实体键也是直接触发）
+    private func hardwareShutter() {
+        guard countdown == nil else { return }
+        triggerShutterFeedback()
+        camera.capturePhoto()
+    }
+
     /// 快门反馈：取景框黑闪约 120 毫秒 + 触感震动（原生同款）
     private func triggerShutterFeedback() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         withAnimation(.easeOut(duration: 0.05)) { shutterBlink = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) {
             withAnimation(.easeIn(duration: 0.12)) { shutterBlink = false }
+        }
+    }
+}
+
+
+/// SwiftUI 实体键接口（iOS 18+ onCameraCaptureEvent，底层 AVCaptureEventInteraction）：
+/// primary = Camera Control / 音量下 / 操作按钮，secondary = 音量上。
+/// 松开（.ended）才触发，与原生一致；低版本系统无此接口，静默跳过。
+private extension View {
+    @ViewBuilder
+    func hardwareCapture(enabled: Bool, action: @escaping () -> Void) -> some View {
+        if #available(iOS 18.0, *) {
+            self.onCameraCaptureEvent(isEnabled: enabled,
+                primaryAction: { event in
+                    if event.phase == .ended { action() }
+                },
+                secondaryAction: { event in
+                    if event.phase == .ended { action() }
+                })
+        } else {
+            self
         }
     }
 }
