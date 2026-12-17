@@ -220,10 +220,13 @@ final class CameraManager: NSObject, ObservableObject {
             format.isProRAW && photoOutput.isAppleProRAWSupported
         photoOutput.isLivePhotoCaptureEnabled =
             format.livePhotoAllowed && photoOutput.isLivePhotoCaptureSupported
+        // 前置输入是方形超广角、不是 TrueDepth，深度/人像遮罩在前置明确关掉，
+        // 避免 supported 为真但管线无数据报 Cannot Record
         photoOutput.isDepthDataDeliveryEnabled =
-            format == .heic12 && photoOutput.isDepthDataDeliverySupported
+            !isFrontCamera && format == .heic12 && photoOutput.isDepthDataDeliverySupported
         photoOutput.isPortraitEffectsMatteDeliveryEnabled =
-            format == .heic12 && photoOutput.isPortraitEffectsMatteDeliverySupported
+            !isFrontCamera && format == .heic12
+            && photoOutput.isPortraitEffectsMatteDeliverySupported
         // 请求当前镜头支持的最大尺寸（不按原生相机的 1x 限制自我阉割）
         if let device = currentDevice,
            let largest = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
@@ -306,8 +309,13 @@ final class CameraManager: NSObject, ObservableObject {
     private func applyFrontDynamicAspect(to device: AVCaptureDevice) {
         guard #available(iOS 26.0, *) else { return }
         let ratio = aspect.dynamicRatio
+        // 只选方形格式（官方：dynamicAspectRatio 只支持方形格式 1280~4032），
+        // 且必须有照片尺寸；非方形视频格式混进来会让预览比例错、拍照无数据。
         let candidates = device.formats.filter {
-            $0.supportedDynamicAspectRatios.contains(ratio)
+            let d = $0.formatDescription.dimensions
+            return d.width == d.height
+                && $0.supportedDynamicAspectRatios.contains(ratio)
+                && !$0.supportedMaxPhotoDimensions.isEmpty
         }
         guard !candidates.isEmpty else { return }
         // 照片尺寸最大优先（4032 档只支持 3x4/4x3，1:1/9:16 自动落到次档）
@@ -335,12 +343,14 @@ final class CameraManager: NSObject, ObservableObject {
     /// 预览前置镜像（照镜子），成片不镜像。每次换输入连接都会重建，必须重新套。
     private func applyConnectionSettings() {
         var previewAngle: CGFloat = 90
-        var captureAngle: CGFloat = 90
+        // 成片角保持旧值 90：iPhone 17 前置传感器竖装，但 AVCapturePhotoOutput
+        // 默认做 sensor orientation compensation，把成片转回旧前置的横向+EXIF，
+        // Apple 文档明确说保持以前的 rotation 值即可；再套 coordinator 成片角会转错。
+        let captureAngle: CGFloat = 90
         if let device = currentDevice {
             let coordinator = AVCaptureDevice.RotationCoordinator(
                 device: device, previewLayer: previewLayer)
             previewAngle = coordinator.videoRotationAngleForHorizonLevelPreview
-            captureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
         }
         if let connection = previewLayer?.connection {
             Self.configure(connection, mirrored: isFrontCamera, angle: previewAngle)
