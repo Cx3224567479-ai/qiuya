@@ -119,10 +119,10 @@ struct ContentView: View {
             if showLevel { level.start() }
         }
         .onDisappear { level.stop() }
-        .onChange(of: showLevel) { _, on in
+        .onChange(of: showLevel) { on in
             if on { level.start() } else { level.stop() }
         }
-        .onChange(of: camera.format) { _, newFormat in
+        .onChange(of: camera.format) { newFormat in
             camera.formatDidChange()
             // 实况意图保留：切回 HEIC 12 自动恢复，不清掉用户开关
             if newFormat.isProRAW && camera.aspect != .fourThree {
@@ -131,10 +131,10 @@ struct ContentView: View {
             }
             camera.persistSettings()
         }
-        .onChange(of: camera.livePhotoOn) { _, _ in camera.persistSettings() }
-        .onChange(of: camera.flashMode) { _, _ in camera.persistSettings() }
-        .onChange(of: camera.timerSeconds) { _, _ in camera.persistSettings() }
-        .onChange(of: camera.statusMessage) { _, message in
+        .onChange(of: camera.livePhotoOn) { _ in camera.persistSettings() }
+        .onChange(of: camera.flashMode) { _ in camera.persistSettings() }
+        .onChange(of: camera.timerSeconds) { _ in camera.persistSettings() }
+        .onChange(of: camera.statusMessage) { message in
             // 普通提示 3 秒自动消失，不常驻遮挡取景
             guard !message.isEmpty else { return }
             Task {
@@ -144,13 +144,13 @@ struct ContentView: View {
                 }
             }
         }
-        .onChange(of: camera.lastSavedInfo) { _, _ in
+        .onChange(of: camera.lastSavedInfo) { _ in
             thumbScale = 0.55
             withAnimation(.spring(response: 0.4, dampingFraction: 0.65)) {
                 thumbScale = 1.0
             }
         }
-        .onChange(of: camera.aspect) { _, _ in
+        .onChange(of: camera.aspect) { _ in
             camera.aspectDidChange()
             camera.persistSettings()
         }
@@ -539,8 +539,10 @@ struct ContentView: View {
                 // 前置两钮在取景框内（原生同款），这里留空保持布局
                 Color.clear.frame(height: 48)
             } else {
-                lensButton("0.5", active: camera.lens == .ultraWide) {
-                    camera.switchLens(to: .ultraWide, zoom: 1)
+                if camera.availableLenses.contains(.ultraWide) {
+                    lensButton("0.5", active: camera.lens == .ultraWide) {
+                        camera.switchLens(to: .ultraWide, zoom: 1)
+                    }
                 }
                 lensButton("1", active: camera.lens == .wide && camera.deviceZoomFactor < 1.9) {
                     camera.switchLens(to: .wide, zoom: 1)
@@ -548,13 +550,16 @@ struct ContentView: View {
                 lensButton("2", active: camera.lens == .wide && camera.deviceZoomFactor >= 1.9) {
                     camera.switchLens(to: .wide, zoom: 2)
                 }
-                lensButton("4", active: camera.lens == .telephoto && camera.deviceZoomFactor < 1.9) {
-                    camera.switchLens(to: .telephoto, zoom: 1)
+                if camera.availableLenses.contains(.telephoto) {
+                    lensButton("4", active: camera.lens == .telephoto && camera.deviceZoomFactor < 1.9) {
+                        camera.switchLens(to: .telephoto, zoom: 1)
+                    }
+                    lensButton("8", active: camera.lens == .telephoto && camera.deviceZoomFactor >= 1.9) {
+                        camera.switchLens(to: .telephoto, zoom: 2)
+                    }
                 }
-                lensButton("8", active: camera.lens == .telephoto && camera.deviceZoomFactor >= 1.9) {
-                    camera.switchLens(to: .telephoto, zoom: 2)
-                }
-                // 微距钮（切超广角近拍）
+                // 微距钮（切超广角近拍，无超广角的机型藏起来）
+                if camera.availableLenses.contains(.ultraWide) {
                 Button {
                     camera.switchLens(to: .ultraWide, zoom: 1)
                     camera.statusMessage = "微距：已切超广角，贴近主体拍"
@@ -565,6 +570,7 @@ struct ContentView: View {
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("微距")
+                }
             }
             if !camera.isFrontCamera {
                 let base: CGFloat = camera.lens == .ultraWide ? 0.5

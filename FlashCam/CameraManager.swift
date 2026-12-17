@@ -114,6 +114,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// 当前物理镜头变焦倍数与可用范围（界面捏合/倍率显示以此为准，不猜）
     @Published var deviceZoomFactor: CGFloat = 1
     @Published var zoomRange: ClosedRange<CGFloat> = 1...10
+    /// 本机实际有的后置镜头（SE 一代只有主摄，0.5/4 钮藏起来，不能用的功能不露面）
+    @Published var availableLenses: Set<LensKind> = [.wide]
     @Published var proRAWSupported = true
     @Published var livePhotoSupported = true
     @Published var lastThumbnail: UIImage? = nil
@@ -152,6 +154,11 @@ final class CameraManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        // 探测本机后置镜头构成（老设备只有主摄就只露 1x/2x）
+        availableLenses = Set(LensKind.allCases.filter {
+            AVCaptureDevice.default($0.deviceType, for: .video, position: .back) != nil
+        })
+        if availableLenses.isEmpty { availableLenses = [.wide] }
         // 设置持久化（原生保留设置同理）：格式/比例/实况/闪光/计时器重启不丢
         let d = UserDefaults.standard
         if let raw = d.string(forKey: "format"), let f = CaptureFormat(rawValue: raw) { format = f }
@@ -204,7 +211,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private var isConfigured = false
-    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationCoordinator: AnyObject? // iOS 17+ RotationCoordinator，老系统为 nil 用固定角
     private var rotationObservers: [NSKeyValueObservation] = []
     private var previewAngle: CGFloat = 90
     private var captureAngle: CGFloat = 90
@@ -364,11 +371,16 @@ final class CameraManager: NSObject, ObservableObject {
             !front && format == .heic12
             && photoOutput.isPortraitEffectsMatteDeliverySupported
         // 请求当前镜头支持的最大尺寸（不按原生相机的 1x 限制自我阉割）
-        if let device = currentDevice,
-           let largest = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
-               Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
-           }) {
-            photoOutput.maxPhotoDimensions = largest
+        // maxPhotoDimensions 是 iOS 16+ API；老系统（如 SE 一代 iOS 15）用高分辨率开关降级
+        if #available(iOS 16.0, *) {
+            if let device = currentDevice,
+               let largest = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
+                   Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
+               }) {
+                photoOutput.maxPhotoDimensions = largest
+            }
+        } else {
+            photoOutput.isHighResolutionCaptureEnabled = photoOutput.isHighResolutionCaptureSupported
         }
     }
 
@@ -566,6 +578,18 @@ final class CameraManager: NSObject, ObservableObject {
     /// 物理旋转手机时预览/成片方向实时跟随，不只在切镜头时算一次。
     /// coordinator 绑定单个设备，换镜头重建；预览角在主队列更新。
     private func refreshRotationCoordinator() {
+        // RotationCoordinator 是 iOS 17+ API；老系统固定竖屏角 90°（界面锁竖屏）
+        guard #available(iOS 17.0, *) else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.previewAngle = 90
+                self.captureAngle = 90
+                if let connection = self.previewLayer?.connection {
+                    Self.configure(connection, mirrored: self.isFrontCamera, angle: 90)
+                }
+            }
+            return
+        }
         guard let device = currentDevice else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -605,7 +629,7 @@ final class CameraManager: NSObject, ObservableObject {
         let front = snapshot?.isFrontCamera ?? isFrontCamera
         let isProRAW = snapshot?.format.isProRAW ?? format.isProRAW
         let angle: CGFloat
-        if front && !isProRAW {
+        if front && !isProRAW, #available(iOS 26.0, *) {
             angle = (captureAngle + 90).truncatingRemainder(dividingBy: 360)
         } else {
             angle = captureAngle
@@ -952,17 +976,21 @@ final class CameraManager: NSObject, ObservableObject {
 
         settings.flashMode = effectiveFlash
         settings.photoQualityPrioritization = snapshot.manualExposure ? .speed : (isFallbackRetry ? .balanced : .quality)
-        let dimensions = chosenDimensions(for: effectiveFormat)
-        // 输出上限必须罩得住本次请求尺寸，否则先抬上限再拍
-        let outputMax = photoOutput.maxPhotoDimensions
-        if Int(dimensions.width) * Int(dimensions.height)
-            > Int(outputMax.width) * Int(outputMax.height) {
-            session.beginConfiguration()
-            photoOutput.maxPhotoDimensions = dimensions
-            session.commitConfiguration()
-            applyConnectionSettings(snapshot: snapshot)
+        if #available(iOS 16.0, *), let dimensions = chosenDimensions(for: effectiveFormat) {
+            // 输出上限必须罩得住本次请求尺寸，否则先抬上限再拍
+            let outputMax = photoOutput.maxPhotoDimensions
+            if Int(dimensions.width) * Int(dimensions.height)
+                > Int(outputMax.width) * Int(outputMax.height) {
+                session.beginConfiguration()
+                photoOutput.maxPhotoDimensions = dimensions
+                session.commitConfiguration()
+                applyConnectionSettings(snapshot: snapshot)
+            }
+            settings.maxPhotoDimensions = dimensions
+        } else {
+            // iOS 15 降级：高分辨率开关
+            settings.isHighResolutionPhotoEnabled = photoOutput.isHighResolutionCaptureEnabled
         }
-        settings.maxPhotoDimensions = dimensions
 
         let liveAllowed = snapshot.format.livePhotoAllowed && snapshot.aspect == .fourThree
             && !(snapshot.isFrontCamera && snapshot.frontLandscape)
@@ -1002,7 +1030,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// 按档位挑尺寸：12 档选不大于约 14MP 的最大一档（避开 deferred-only 24MP），
     /// 48 档选不大于约 52MP 的最大一档；没有合适档时取最接近的可用档。
     /// 尺寸只是请求，系统可降级，实际像素保存后回显。
-    private func chosenDimensions(for format: CaptureFormat) -> CMVideoDimensions {
+    private func chosenDimensions(for format: CaptureFormat) -> CMVideoDimensions? {
+        // 尺寸挑选是 iOS 16+ API；老系统返回 nil，走高分辨率开关默认尺寸
+        guard #available(iOS 16.0, *) else { return nil }
         guard let device = currentDevice else { return photoOutput.maxPhotoDimensions }
         let supported = device.activeFormat.supportedMaxPhotoDimensions
         guard !supported.isEmpty else { return photoOutput.maxPhotoDimensions }
