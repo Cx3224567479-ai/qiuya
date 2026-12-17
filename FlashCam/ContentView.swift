@@ -69,6 +69,12 @@ struct ContentView: View {
     @State private var pressStart: Date? = nil
     @State private var showFormatPicker = false
     @State private var shutterBlink = false
+    @State private var focusScale: CGFloat = 1.0
+    @State private var focusFadeTask: Task<Void, Never>? = nil
+    @State private var biasDragStart: Float? = nil
+    @State private var showParams = true
+    @State private var thumbScale: CGFloat = 1.0
+    @State private var flipRotation: Double = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -77,9 +83,12 @@ struct ContentView: View {
                     topBar
                         .frame(height: 54)
                     viewfinder(maxWidth: geo.size.width,
-                               maxHeight: geo.size.height - 54 - 52 - 100 - 104)
+                               maxHeight: geo.size.height - 54 - 52 - (showParams ? 100 : 0) - 104)
                     lensBar.frame(height: 52)
-                    parameterBar.frame(height: 100)
+                    if showParams {
+                        parameterBar.frame(height: 100)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                     shutterBar.frame(height: 104)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
@@ -107,6 +116,12 @@ struct ContentView: View {
             if newFormat.isProRAW && camera.aspect != .fourThree {
                 camera.aspect = .fourThree
                 camera.statusMessage = "ProRAW 锁定 4:3（裁切会破坏 RAW 数据）"
+            }
+        }
+        .onChange(of: camera.lastSavedInfo) { _, _ in
+            thumbScale = 0.55
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.65)) {
+                thumbScale = 1.0
             }
         }
         .onChange(of: camera.aspect) { _, newAspect in
@@ -152,8 +167,32 @@ struct ContentView: View {
                 .onTapGesture { location in
                     focusPoint = location
                     focusLocked = false
+                    // 原生对焦框动画：大框收缩定格，停留后淡出
+                    focusScale = 1.45
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                        focusScale = 1.0
+                    }
+                    focusFadeTask?.cancel()
+                    focusFadeTask = Task {
+                        try? await Task.sleep(nanoseconds: 1_600_000_000)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            if !focusLocked { focusPoint = nil }
+                        }
+                    }
                     camera.focus(atLayerPoint: location, in: CGSize(width: width, height: height))
                 }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 40)
+                        .onEnded { value in
+                            // 原生：上滑展开控制栏，下滑收起
+                            if value.translation.height < -40 && abs(value.translation.width) < 60 {
+                                withAnimation(.easeOut(duration: 0.22)) { showParams = true }
+                            } else if value.translation.height > 40 && abs(value.translation.width) < 60 {
+                                withAnimation(.easeOut(duration: 0.22)) { showParams = false }
+                            }
+                        }
+                )
                 .gesture(
                     LongPressGesture(minimumDuration: 0.6)
                         .sequenced(before: DragGesture(minimumDistance: 0))
@@ -161,6 +200,8 @@ struct ContentView: View {
                             if case .second(true, let drag) = value, let drag {
                                 focusPoint = drag.location
                                 focusLocked = true
+                                focusFadeTask?.cancel()
+                                focusScale = 1.0
                                 camera.lockFocusExposure(
                                     atLayerPoint: drag.location,
                                     in: CGSize(width: width, height: height))
@@ -195,23 +236,6 @@ struct ContentView: View {
                 }
             }
             .frame(width: width, height: height)
-            .allowsHitTesting(false)
-            // 引闪占位状态贴取景框右上角，不挤顶部按钮
-            VStack {
-                HStack {
-                    Spacer()
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.gray).frame(width: 7, height: 7)
-                        Text(camera.flashTrigger.statusText)
-                            .font(.caption2).foregroundColor(.white)
-                    }
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(Color.black.opacity(0.45)).cornerRadius(10)
-                }
-                Spacer()
-            }
-            .frame(width: width, height: height)
-            .padding(8)
             .allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -255,6 +279,7 @@ struct ContentView: View {
                 RoundedRectangle(cornerRadius: 2)
                     .stroke(Color.yellow, lineWidth: 1.5)
                     .frame(width: 72, height: 72)
+                    .scaleEffect(focusScale)
                     .overlay(alignment: .top) {
                         if focusLocked {
                             Text("自动曝光/自动对焦锁定")
@@ -264,17 +289,23 @@ struct ContentView: View {
                     }
                 // 曝光小太阳（原生同款：对焦框旁竖滑杆）
                 if !camera.manualExposure {
-                    VStack(spacing: 2) {
-                        Image(systemName: "sun.max.fill")
-                            .font(.caption).foregroundColor(.yellow)
-                        Slider(value: Binding(
-                            get: { Double(camera.exposureBias) },
-                            set: { camera.setExposureBias(Float($0)) }
-                        ), in: -2...2)
-                        .rotationEffect(.degrees(-90))
-                        .frame(width: 90, height: 28)
-                    }
-                    .frame(width: 36)
+                    // 原生小太阳：上下拖动调曝光补偿，太阳随之移动
+                    Image(systemName: "sun.max.fill")
+                        .font(.body).foregroundColor(.yellow)
+                        .frame(width: 36, height: 72)
+                        .contentShape(Rectangle())
+                        .offset(y: CGFloat(-camera.exposureBias) * 14)
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    if biasDragStart == nil { biasDragStart = camera.exposureBias }
+                                    let bias = (biasDragStart ?? 0)
+                                        - Float(value.translation.height) / 45
+                                    camera.setExposureBias(min(max(bias, -2), 2))
+                                    focusFadeTask?.cancel()
+                                }
+                                .onEnded { _ in biasDragStart = nil }
+                        )
                 }
             }
             .position(x: focusPoint.x + 20, y: focusPoint.y)
@@ -303,13 +334,10 @@ struct ContentView: View {
                 .contentShape(Rectangle())
             }
 
-            topIcon(camera.livePhotoOn ? "livephoto" : "livephoto.slash",
-                    color: camera.livePhotoAllowedNow
-                        ? (camera.livePhotoOn ? .yellow : .white) : .gray) {
-                if camera.livePhotoAllowedNow {
+            if camera.livePhotoAllowedNow {
+                topIcon(camera.livePhotoOn ? "livephoto" : "livephoto.slash",
+                        color: camera.livePhotoOn ? .yellow : .white) {
                     camera.livePhotoOn.toggle()
-                } else {
-                    camera.statusMessage = "实况只在 HEIC 12MP + 4:3 下可用（系统限制）"
                 }
             }
             topIcon(camera.flashMode == .off ? "bolt.slash" : "bolt.fill",
@@ -321,18 +349,15 @@ struct ContentView: View {
                 }
             }
             // 宽高比循环：4:3 -> 1:1 -> 16:9（原生同款）
-            Button {
-                if camera.format.isProRAW {
-                    camera.statusMessage = "ProRAW 锁定 4:3（裁切会破坏 RAW 数据）"
-                } else {
+            if !camera.format.isProRAW {
+                Button {
                     camera.aspect = camera.aspect.next
+                } label: {
+                    Text(camera.aspect.rawValue)
+                        .font(.footnote.bold()).foregroundColor(.white)
+                        .frame(minWidth: 48, minHeight: 48)
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                Text(camera.aspect.rawValue)
-                    .font(.footnote.bold())
-                    .foregroundColor(camera.format.isProRAW ? .gray : .white)
-                    .frame(minWidth: 48, minHeight: 48)
-                    .contentShape(Rectangle())
             }
             // 计时器循环：关 -> 3s -> 10s（原生同款）
             Button {
@@ -544,7 +569,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
             }
-            paramSlider.frame(height: 44)
+            paramSlider.frame(height: 44).tint(.yellow)
         }
         .padding(.horizontal, 14)
     }
@@ -631,6 +656,7 @@ struct ContentView: View {
                     }
                 }
                 .frame(width: 48, height: 48)
+                .scaleEffect(thumbScale)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8)
                     .stroke(Color.white.opacity(0.6), lineWidth: 1))
@@ -679,12 +705,16 @@ struct ContentView: View {
 
             // 翻转相机
             Button {
+                withAnimation(.spring(response: 0.45, dampingFraction: 0.75)) {
+                    flipRotation += 180
+                }
                 camera.toggleFrontCamera()
                 zoomFactor = 1; lastZoomFactor = 1
                 focusPoint = nil; focusLocked = false
             } label: {
                 Image(systemName: "arrow.triangle.2.circlepath.camera")
                     .font(.title3).foregroundColor(.white)
+                    .rotationEffect(.degrees(flipRotation))
                     .frame(width: 56, height: 56)
                     .background(Color.white.opacity(0.16))
                     .clipShape(Circle())
