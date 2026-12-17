@@ -141,7 +141,7 @@ struct ContentView: View {
 
     // MARK: - 取景框：按宽高比定框，上下左右黑边放控件，所见即所得
     private func viewfinder(maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
-        let ratio = camera.aspect.portraitRatio // 宽/高
+        let ratio = camera.frameRatio // 宽/高（前置横置时横过来）
         let width = min(maxWidth, maxHeight * ratio)
         let height = width / ratio
         return ZStack {
@@ -466,10 +466,18 @@ struct ContentView: View {
     private var lensBar: some View {
         HStack(spacing: 14) {
             if camera.isFrontCamera {
-                Text("前置")
-                    .font(.footnote.bold()).foregroundColor(.yellow)
-                    .frame(width: 48, height: 48)
-                    .background(Color.white.opacity(0.18)).clipShape(Circle())
+                // 原生前置两圆钮：扩/缩视野、横置/竖置构图（快门上方）
+                frontButton(camera.frontWide
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "arrow.up.left.and.arrow.down.right",
+                            active: camera.frontWide) {
+                    camera.toggleFrontWide()
+                }
+                frontButton("rectangle.portrait.rotate", active: camera.frontLandscape) {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        camera.toggleFrontLandscape()
+                    }
+                }
             } else {
                 lensButton("0.5", active: camera.lens == .ultraWide) {
                     zoomFactor = 1; lastZoomFactor = 1
@@ -501,7 +509,7 @@ struct ContentView: View {
                         .contentShape(Rectangle())
                 }
             }
-            if zoomFactor > 1.05 {
+            if !camera.isFrontCamera && zoomFactor > 1.05 {
                 Text(String(format: "%.1fx", zoomFactor))
                     .font(.footnote.bold()).foregroundColor(.yellow)
             }
@@ -516,6 +524,19 @@ struct ContentView: View {
                 .foregroundColor(active ? .yellow : .white)
                 .frame(width: 48, height: 48)
                 .background(Color.white.opacity(active ? 0.22 : 0.12))
+                .clipShape(Circle())
+                .contentShape(Circle())
+        }
+    }
+
+    private func frontButton(_ icon: String, active: Bool,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.body.bold())
+                .foregroundColor(active ? .yellow : .white)
+                .frame(width: 48, height: 48)
+                .background(Color.black.opacity(0.55))
                 .clipShape(Circle())
                 .contentShape(Circle())
         }

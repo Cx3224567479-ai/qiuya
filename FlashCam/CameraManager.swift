@@ -66,14 +66,18 @@ enum AspectRatio: String, CaseIterable, Identifiable {
         case .sixteenNine: return 9.0 / 16.0
         }
     }
-    /// iOS 26 方形前置传感器的动态宽高比（竖屏取景：4:3 即 3x4）
+    /// iOS 26 方形前置传感器的动态宽高比（竖置：4:3 即 3x4；横置不用转手机，裁 4x3）
     @available(iOS 26.0, *)
-    var dynamicRatio: AVCaptureDevice.AspectRatio {
+    func dynamicRatio(landscape: Bool) -> AVCaptureDevice.AspectRatio {
         switch self {
-        case .fourThree: return .ratio3x4
+        case .fourThree: return landscape ? .ratio4x3 : .ratio3x4
         case .square: return .ratio1x1
-        case .sixteenNine: return .ratio9x16
+        case .sixteenNine: return landscape ? .ratio16x9 : .ratio9x16
         }
+    }
+    /// 当前构图取景框 宽/高（前置横置时横过来）
+    func frameRatio(landscape: Bool) -> CGFloat {
+        landscape && self != .square ? 1.0 / portraitRatio : portraitRatio
     }
     var next: AspectRatio {
         switch self {
@@ -100,6 +104,10 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var timerSeconds: Int = 0
     @Published var exposureBias: Float = 0
     @Published var isFrontCamera = false
+    /// 前置横置构图（原生旋转钮：不用转手机，方形传感器裁横幅）
+    @Published var frontLandscape = false
+    /// 前置广视野（原生扩视野钮：缩到最广；关时是默认窄视野）
+    @Published var frontWide = false
     @Published var lastThumbnail: UIImage? = nil
 
     /// 预览层（界面赋值，用于点按坐标换算）；赋值后重套方向/镜像，
@@ -109,7 +117,11 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// 实况当前是否可用：HEIC 12MP 且 4:3
-    var livePhotoAllowedNow: Bool { format.livePhotoAllowed && aspect == .fourThree }
+    var livePhotoAllowedNow: Bool {
+        format.livePhotoAllowed && aspect == .fourThree && !(isFrontCamera && frontLandscape)
+    }
+    /// 当前取景框比例（后置恒竖置，前置可横置）
+    var frameRatio: CGFloat { aspect.frameRatio(landscape: isFrontCamera && frontLandscape) }
 
     // 手动控制（原生相机没有，第三方 App 可以做）
     @Published var manualExposure = false
@@ -138,6 +150,7 @@ final class CameraManager: NSObject, ObservableObject {
         var expectsLiveMovie: Bool
         var liveMovieDone = false
         var aspect: AspectRatio = .fourThree
+        var landscape = false
         var isProRAW = false
         var isFallbackRetry = false
     }
@@ -255,7 +268,42 @@ final class CameraManager: NSObject, ObservableObject {
             self.refreshFlashSupport()
             self.applyConnectionSettings()
             self.applyManualSettings()
+            if self.isFrontCamera { self.applyFrontZoom(animated: false) }
             DispatchQueue.main.async { self.lens = newLens }
+        }
+    }
+
+    /// 前置横置/竖置切换（原生旋转钮）
+    func toggleFrontLandscape() {
+        guard isFrontCamera else { return }
+        frontLandscape.toggle()
+        if frontLandscape { livePhotoOn = false }
+        aspectDidChange()
+    }
+
+    /// 前置放大/缩小视野切换（原生扩视野钮）
+    func toggleFrontWide() {
+        guard isFrontCamera else { return }
+        frontWide.toggle()
+        sessionQueue.async { [weak self] in self?.applyFrontZoom(animated: true) }
+    }
+
+    /// 广视野 = 设备最小变焦（方形传感器全视野）；窄视野 = 广的 1.25 倍
+    /// （原生约 0.8x 与 1x 两档）。最小值若为 1.0，窄档即 1.25，比例不变。
+    private func applyFrontZoom(animated: Bool) {
+        guard let device = currentDevice else { return }
+        let wide = device.minAvailableVideoZoomFactor
+        let target = frontWide ? wide : min(wide * 1.25, device.maxAvailableVideoZoomFactor)
+        do {
+            try device.lockForConfiguration()
+            if animated {
+                device.ramp(toVideoZoomFactor: target, withRate: 4.0)
+            } else {
+                device.videoZoomFactor = target
+            }
+            device.unlockForConfiguration()
+        } catch {
+            print("[Camera] 前置视野切换失败: \(error)")
         }
     }
 
@@ -308,7 +356,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// 旧前置（4:3 传感器）无此 API，跳过，靠取景框 + 拍后裁切。
     private func applyFrontDynamicAspect(to device: AVCaptureDevice) {
         guard #available(iOS 26.0, *) else { return }
-        let ratio = aspect.dynamicRatio
+        let ratio = aspect.dynamicRatio(landscape: frontLandscape)
         // 只选方形格式（官方：dynamicAspectRatio 只支持方形格式 1280~4032），
         // 且必须有照片尺寸；非方形视频格式混进来会让预览比例错、拍照无数据。
         let candidates = device.formats.filter {
@@ -533,7 +581,7 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async {
             do {
                 try device.lockForConfiguration()
-                device.videoZoomFactor = min(max(factor, 1.0), device.maxAvailableVideoZoomFactor)
+                device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
                 device.unlockForConfiguration()
             } catch {
                 print("[Camera] 变焦失败: \(error)")
@@ -664,6 +712,7 @@ final class CameraManager: NSObject, ObservableObject {
         pendingCaptures[settings.uniqueID] = PendingCapture(
             photoData: nil, liveMovieURL: settings.livePhotoMovieFileURL,
             expectsLiveMovie: wantsLive, aspect: aspect,
+            landscape: isFrontCamera && frontLandscape,
             isProRAW: effectiveFormat.isProRAW, isFallbackRetry: isFallbackRetry)
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
@@ -695,10 +744,11 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// 把 HEIC 数据按竖屏宽高比居中裁切并重新编码（保留元数据，方向归一）
-    static func croppedHEICData(_ data: Data, aspect: AspectRatio) -> Data? {
+    static func croppedHEICData(_ data: Data, aspect: AspectRatio,
+                                landscape: Bool = false) -> Data? {
         guard let image = UIImage(data: data) else { return nil }
-        let size = image.size // 已含方向，竖屏宽<高
-        let targetRatio = aspect.portraitRatio
+        let size = image.size // 已含方向
+        let targetRatio = aspect.frameRatio(landscape: landscape)
         // 已是目标比例（如前置动态宽高比裁好的）直接用原图，不重复裁切重编码
         if abs(size.width / size.height - targetRatio) < 0.01 { return nil }
         var cropSize = size
@@ -804,9 +854,11 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         }
         var finalData = data
         if let pending = pendingCaptures[id], !pending.isProRAW,
-           pending.aspect != .fourThree {
-            // HEIC 按所选宽高比居中裁切，与取景框所见一致
-            finalData = Self.croppedHEICData(data, aspect: pending.aspect) ?? data
+           pending.aspect != .fourThree || pending.landscape {
+            // HEIC 按所选宽高比（含前置横置）居中裁切，与取景框所见一致；
+            // 动态宽高比已裁好的图比例吻合，croppedHEICData 直接放行不重编码
+            finalData = Self.croppedHEICData(data, aspect: pending.aspect,
+                                             landscape: pending.landscape) ?? data
         }
         pendingCaptures[id]?.photoData = finalData
         DispatchQueue.main.async {
