@@ -128,12 +128,19 @@ struct ContentView: View {
                     focusLocked = false
                     camera.focus(atLayerPoint: location, in: CGSize(width: width, height: height))
                 }
-                .onLongPressGesture(minimumDuration: 0.6) { location in
-                    focusPoint = location
-                    focusLocked = true
-                    camera.lockFocusExposure(atLayerPoint: location,
-                                             in: CGSize(width: width, height: height))
-                }
+                .gesture(
+                    LongPressGesture(minimumDuration: 0.6)
+                        .sequenced(before: DragGesture(minimumDistance: 0))
+                        .onEnded { value in
+                            if case .second(true, let drag) = value, let drag {
+                                focusPoint = drag.location
+                                focusLocked = true
+                                camera.lockFocusExposure(
+                                    atLayerPoint: drag.location,
+                                    in: CGSize(width: width, height: height))
+                            }
+                        }
+                )
                 .gesture(
                     MagnificationGesture()
                         .onChanged { value in
