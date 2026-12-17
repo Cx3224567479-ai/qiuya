@@ -60,21 +60,28 @@ struct ContentView: View {
     @State private var shutterPressed = false
     @State private var burstTask: Task<Void, Never>? = nil
     @State private var pressStart: Date? = nil
+    @State private var showFormatPicker = false
 
     var body: some View {
         GeometryReader { geo in
-            VStack(spacing: 0) {
-                topBar
-                    .frame(height: 54)
-                viewfinder(maxWidth: geo.size.width,
-                           maxHeight: geo.size.height - 54 - 44 - 92 - 36 - 96)
-                lensBar.frame(height: 44)
-                parameterBar.frame(height: 92)
-                modeStrip.frame(height: 36)
-                shutterBar.frame(height: 96)
+            ZStack(alignment: .topLeading) {
+                VStack(spacing: 0) {
+                    topBar
+                        .frame(height: 54)
+                    viewfinder(maxWidth: geo.size.width,
+                               maxHeight: geo.size.height - 54 - 44 - 92 - 36 - 96)
+                    lensBar.frame(height: 44)
+                    parameterBar.frame(height: 92)
+                    modeStrip.frame(height: 36)
+                    shutterBar.frame(height: 96)
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .background(Color.black)
+
+                if showFormatPicker {
+                    formatPickerOverlay(width: geo.size.width)
+                }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .background(Color.black)
         }
         .ignoresSafeArea(.container, edges: .bottom)
         .statusBarHidden(true)
@@ -170,6 +177,23 @@ struct ContentView: View {
             }
             .frame(width: width, height: height)
             .allowsHitTesting(false)
+            // 引闪占位状态贴取景框右上角，不挤顶部按钮
+            VStack {
+                HStack {
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.gray).frame(width: 7, height: 7)
+                        Text(camera.flashTrigger.statusText)
+                            .font(.caption2).foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.black.opacity(0.45)).cornerRadius(10)
+                }
+                Spacer()
+            }
+            .frame(width: width, height: height)
+            .padding(8)
+            .allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -241,24 +265,23 @@ struct ContentView: View {
     // MARK: - 顶部控制栏（原生：格式胶囊 + 一排小图标，全部 44pt 点击区）
     private var topBar: some View {
         HStack(spacing: 2) {
-            Menu {
-                ForEach(CaptureFormat.allCases) { f in
-                    Button {
-                        camera.format = f
-                    } label: {
-                        if camera.format == f {
-                            Label(f.rawValue, systemImage: "checkmark")
-                        } else {
-                            Text(f.rawValue)
-                        }
-                    }
+            // 格式胶囊：点击区放大，点开自定义大面板（不用系统 Menu，行太小易误触）
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showFormatPicker.toggle()
                 }
             } label: {
-                Text(camera.format.pillText)
-                    .font(.footnote.bold()).foregroundColor(.white)
-                    .padding(.horizontal, 10)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .background(Color.white.opacity(0.18)).cornerRadius(16)
+                HStack(spacing: 4) {
+                    Text(camera.format.pillText)
+                        .font(.subheadline.bold()).foregroundColor(.white)
+                    Image(systemName: showFormatPicker ? "chevron.up" : "chevron.down")
+                        .font(.caption.bold()).foregroundColor(.white)
+                }
+                .padding(.horizontal, 14)
+                .frame(minWidth: 76, minHeight: 48)
+                .background(Color.white.opacity(showFormatPicker ? 0.32 : 0.18))
+                .cornerRadius(18)
+                .contentShape(Rectangle())
             }
 
             topIcon(camera.livePhotoOn ? "livephoto" : "livephoto.slash",
@@ -289,7 +312,8 @@ struct ContentView: View {
                 Text(camera.aspect.rawValue)
                     .font(.footnote.bold())
                     .foregroundColor(camera.format.isProRAW ? .gray : .white)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: 48, minHeight: 48)
+                    .contentShape(Rectangle())
             }
             // 计时器循环：关 -> 3s -> 10s（原生同款）
             Button {
@@ -305,19 +329,13 @@ struct ContentView: View {
                             .offset(y: 14)
                     }
                 }
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: 48, minHeight: 48)
+                .contentShape(Rectangle())
             }
             topIcon("grid", color: showGrid ? .yellow : .white) { showGrid.toggle() }
             topIcon("level", color: showLevel ? .yellow : .white) { showLevel.toggle() }
 
             Spacer(minLength: 0)
-            // 引闪占位状态
-            HStack(spacing: 4) {
-                Circle().fill(Color.gray).frame(width: 7, height: 7)
-                Text(camera.flashTrigger.statusText)
-                    .font(.caption2).foregroundColor(.gray)
-            }
-            .padding(.trailing, 4)
         }
         .padding(.horizontal, 8)
     }
@@ -328,9 +346,72 @@ struct ContentView: View {
             Image(systemName: name)
                 .font(.body)
                 .foregroundColor(color)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: 48, minHeight: 48)
                 .contentShape(Rectangle())
         }
+    }
+
+    // MARK: - 格式选择面板（自定义大按钮，整行可点，替代系统 Menu）
+    private func formatPickerOverlay(width: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            // 半透明遮罩：点面板外任意处收起
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        showFormatPicker = false
+                    }
+                }
+
+            VStack(spacing: 0) {
+                ForEach(Array(CaptureFormat.allCases.enumerated()), id: \.element.id) { index, f in
+                    let selected = camera.format == f
+                    Button {
+                        camera.format = f
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            showFormatPicker = false
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "checkmark")
+                                .font(.body.bold())
+                                .foregroundColor(.yellow)
+                                .opacity(selected ? 1 : 0)
+                                .frame(width: 24)
+                            Text(f.rawValue)
+                                .font(.title3.weight(selected ? .bold : .regular))
+                                .foregroundColor(selected ? .yellow : .white)
+                            Spacer()
+                            if f.livePhotoAllowed {
+                                Text("可实况")
+                                    .font(.caption).foregroundColor(.gray)
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .frame(maxWidth: .infinity, minHeight: 60)
+                        .background(selected ? Color.white.opacity(0.14) : Color.clear)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if index < CaptureFormat.allCases.count - 1 {
+                        Divider()
+                            .background(Color.white.opacity(0.15))
+                            .padding(.leading, 54)
+                    }
+                }
+            }
+            .frame(width: min(width - 24, 320))
+            .background(Color(white: 0.16).opacity(0.97))
+            .cornerRadius(18)
+            .overlay(RoundedRectangle(cornerRadius: 18)
+                .stroke(Color.white.opacity(0.18), lineWidth: 1))
+            .shadow(color: .black.opacity(0.5), radius: 16, y: 6)
+            .padding(.leading, 12)
+            .padding(.top, 58)
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
     // MARK: - 焦段钮（原生：取景框下方圆钮，选中变黄放大）
