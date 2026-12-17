@@ -102,8 +102,11 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isFrontCamera = false
     @Published var lastThumbnail: UIImage? = nil
 
-    /// 预览层（界面赋值，用于点按坐标换算）
-    weak var previewLayer: AVCaptureVideoPreviewLayer?
+    /// 预览层（界面赋值，用于点按坐标换算）；赋值后重套方向/镜像，
+    /// 否则预览层晚于 session 配置就绪时，前置方向角没人套。
+    weak var previewLayer: AVCaptureVideoPreviewLayer? {
+        didSet { sessionQueue.async { [weak self] in self?.applyConnectionSettings() } }
+    }
 
     /// 实况当前是否可用：HEIC 12MP 且 4:3
     var livePhotoAllowedNow: Bool { format.livePhotoAllowed && aspect == .fourThree }
@@ -326,20 +329,31 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 预览与成片连接统一：竖屏 90 度；预览前置镜像（原生同款），成片不镜像。
-    /// 每次换输入连接都会重建，必须重新套，否则前置比例/方向会漂。
+    /// 预览与成片方向：不能写死 90 度——前置（尤其 iPhone 17 方形传感器）
+    /// 与后置的传感器朝向不同，写死会让前置预览/成片转错方向。
+    /// 用系统 RotationCoordinator 按当前镜头分别算预览角与成片角（原生同款）；
+    /// 预览前置镜像（照镜子），成片不镜像。每次换输入连接都会重建，必须重新套。
     private func applyConnectionSettings() {
+        var previewAngle: CGFloat = 90
+        var captureAngle: CGFloat = 90
+        if let device = currentDevice {
+            let coordinator = AVCaptureDevice.RotationCoordinator(
+                device: device, previewLayer: previewLayer)
+            previewAngle = coordinator.videoRotationAngleForHorizonLevelPreview
+            captureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+        }
         if let connection = previewLayer?.connection {
-            Self.configure(connection, mirrored: isFrontCamera)
+            Self.configure(connection, mirrored: isFrontCamera, angle: previewAngle)
         }
         if let connection = photoOutput.connection(with: .video) {
-            Self.configure(connection, mirrored: false)
+            Self.configure(connection, mirrored: false, angle: captureAngle)
         }
     }
 
-    static func configure(_ connection: AVCaptureConnection, mirrored: Bool) {
-        if connection.isVideoRotationAngleSupported(90) {
-            connection.videoRotationAngle = 90
+    static func configure(_ connection: AVCaptureConnection, mirrored: Bool,
+                          angle: CGFloat? = nil) {
+        if let angle, connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
         }
         if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false
@@ -547,6 +561,8 @@ final class CameraManager: NSObject, ObservableObject {
     /// 尺寸只从 activeFormat.supportedMaxPhotoDimensions 里挑且不超过输出上限、编码看可用列表。
     /// isFallbackRetry 为安全重拍：HEIC、关闪光、balanced、无实况/深度/遮罩、12MP 尺寸。
     private func performCapture(isFallbackRetry: Bool = false) {
+        // 拍照前再套一次方向/镜像，防止换镜头后连接重建把前置方向冲掉
+        applyConnectionSettings()
         // Cannot Record（-11803）常见于 session 没在跑/管线没数据，先确保在跑
         guard session.isRunning else {
             session.startRunning()
