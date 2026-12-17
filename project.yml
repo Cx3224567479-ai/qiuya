@@ -12,7 +12,7 @@ targets:
     info:
       path: FlashCam/Info.plist
       properties:
-        CFBundleDisplayName: 闪相机
+        CFBundleDisplayName: 同闪相机
         NSCameraUsageDescription: 拍照需要使用相机
         NSMicrophoneUsageDescription: 实况照片录制声音需要使用麦克风
         NSPhotoLibraryAddUsageDescription: 把拍好的照片保存到相册
