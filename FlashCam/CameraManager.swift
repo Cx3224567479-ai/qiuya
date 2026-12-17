@@ -106,7 +106,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isFrontCamera = false
     /// 前置横置构图（原生旋转钮：不用转手机，方形传感器裁横幅）
     @Published var frontLandscape = false
-    /// 前置广视野（原生扩视野钮：缩到最广；关时是默认窄视野）
+    /// 前置广视野（原生扩视野钮：缩到最广；关时是默认窄视野）。
+    /// 横置时自动开（广角全视野），切回竖置自动关（恢复窄档）。
     @Published var frontWide = false
     @Published var lastThumbnail: UIImage? = nil
 
@@ -274,11 +275,16 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// 前置横置/竖置切换（原生旋转钮）
+    /// 原生逻辑：横置调用广角全视野，竖置恢复窄档，视野档随横竖自动联动
     func toggleFrontLandscape() {
         guard isFrontCamera else { return }
         frontLandscape.toggle()
+        frontWide = frontLandscape
         if frontLandscape { livePhotoOn = false }
         aspectDidChange()
+        // 与 aspectDidChange 同在 sessionQueue 串行执行，排在其后：
+        // 先重配动态宽高比，再平滑变焦到广/窄档
+        sessionQueue.async { [weak self] in self?.applyFrontZoom(animated: true) }
     }
 
     /// 前置放大/缩小视野切换（原生扩视野钮）
