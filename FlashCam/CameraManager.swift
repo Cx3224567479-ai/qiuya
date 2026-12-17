@@ -455,8 +455,13 @@ final class CameraManager: NSObject, ObservableObject {
                 self.actualISO = device.iso
             }
             if !self.manualWhiteBalance {
-                let tempAndTint = device.temperatureAndTintValues(
-                    for: device.deviceWhiteBalanceGains)
+                // 设备刚启动/切镜头时 gains 可能为 0 或越界，直接换算会抛异常崩溃，先钳制到合法范围
+                var gains = device.deviceWhiteBalanceGains
+                let maxGain = max(device.maxWhiteBalanceGain, 1)
+                gains.redGain = gains.redGain.isFinite ? min(max(gains.redGain, 1), maxGain) : 1
+                gains.greenGain = gains.greenGain.isFinite ? min(max(gains.greenGain, 1), maxGain) : 1
+                gains.blueGain = gains.blueGain.isFinite ? min(max(gains.blueGain, 1), maxGain) : 1
+                let tempAndTint = device.temperatureAndTintValues(for: gains)
                 if tempAndTint.temperature > 0 {
                     self.actualColorTemperature = tempAndTint.temperature
                 }
