@@ -60,14 +60,17 @@ struct ContentView: View {
     @StateObject private var level = LevelMonitor()
     @State private var focusPoint: CGPoint? = nil
     @State private var focusLocked = false
-    @State private var showGrid = false
-    @State private var showLevel = false
+    @AppStorage("showGrid") private var showGrid = false
+    @AppStorage("showLevel") private var showLevel = false
     @State private var selectedParam: ParamKind = .shutter
     @State private var activeDial: ParamKind? = nil
     @State private var lastDialTick: Int = -1
     @State private var lastDialEnd: Date? = nil
-    @State private var zoomFactor: CGFloat = 1.0
-    @State private var lastZoomFactor: CGFloat = 1.0
+    @State private var pinchBaseZoom: CGFloat? = nil
+    @State private var burstCount = 0
+    @State private var countdownTask: Task<Void, Never>? = nil
+    @State private var dialStartFraction: Double? = nil
+    @State private var dialStartAngle: Double? = nil
     @State private var countdown: Int? = nil
     @State private var shutterPressed = false
     @State private var burstTask: Task<Void, Never>? = nil
@@ -113,15 +116,32 @@ struct ContentView: View {
         }
         .onAppear {
             camera.requestAuthorizationAndStart()
-            level.start()
+            if showLevel { level.start() }
         }
         .onDisappear { level.stop() }
+        .onChange(of: showLevel) { _, on in
+            if on { level.start() } else { level.stop() }
+        }
         .onChange(of: camera.format) { _, newFormat in
             camera.formatDidChange()
-            if !newFormat.livePhotoAllowed { camera.livePhotoOn = false }
+            // 实况意图保留：切回 HEIC 12 自动恢复，不清掉用户开关
             if newFormat.isProRAW && camera.aspect != .fourThree {
                 camera.aspect = .fourThree
                 camera.statusMessage = "ProRAW 锁定 4:3（裁切会破坏 RAW 数据）"
+            }
+            camera.persistSettings()
+        }
+        .onChange(of: camera.livePhotoOn) { _, _ in camera.persistSettings() }
+        .onChange(of: camera.flashMode) { _, _ in camera.persistSettings() }
+        .onChange(of: camera.timerSeconds) { _, _ in camera.persistSettings() }
+        .onChange(of: camera.statusMessage) { _, message in
+            // 普通提示 3 秒自动消失，不常驻遮挡取景
+            guard !message.isEmpty else { return }
+            Task {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                await MainActor.run {
+                    if camera.statusMessage == message { camera.statusMessage = "" }
+                }
             }
         }
         .onChange(of: camera.lastSavedInfo) { _, _ in
@@ -130,12 +150,9 @@ struct ContentView: View {
                 thumbScale = 1.0
             }
         }
-        .onChange(of: camera.aspect) { _, newAspect in
+        .onChange(of: camera.aspect) { _, _ in
             camera.aspectDidChange()
-            if newAspect != .fourThree && camera.livePhotoOn {
-                camera.livePhotoOn = false
-                camera.statusMessage = "实况只在 4:3 下可用，已关闭"
-            }
+            camera.persistSettings()
         }
     }
 
@@ -155,7 +172,7 @@ struct ContentView: View {
                 .clipped()
                 .overlay { gridOverlay(width: width, height: height) }
                 .overlay { levelOverlay(width: width) }
-                .overlay { focusOverlay }
+                .overlay { focusOverlay(width: width) }
                 .overlay {
                     // 快门帘幕感：按快门瞬间取景框黑闪一下（原生同款）
                     Color.black.opacity(shutterBlink ? 1 : 0)
@@ -167,6 +184,31 @@ struct ContentView: View {
                             .font(.system(size: 96, weight: .thin))
                             .foregroundColor(.white)
                             .shadow(radius: 8)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    // 原生前置两圆钮在取景框内底部：扩/缩视野、横置/竖置
+                    if camera.isFrontCamera {
+                        HStack(spacing: 14) {
+                            frontButton(camera.frontWide
+                                        ? "arrow.down.right.and.arrow.up.left"
+                                        : "arrow.up.left.and.arrow.down.right",
+                                        active: camera.frontWide) {
+                                camera.toggleFrontWide()
+                            }
+                            .accessibilityLabel(camera.frontWide ? "缩小视野" : "扩大视野")
+                            // 1:1 横竖同构图，旋转钮无意义，藏起
+                            if camera.aspect != .square {
+                                frontButton("rectangle.portrait.rotate",
+                                            active: camera.frontLandscape) {
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        camera.toggleFrontLandscape()
+                                    }
+                                }
+                                .accessibilityLabel(camera.frontLandscape ? "竖置构图" : "横置构图")
+                            }
+                        }
+                        .padding(.bottom, 12)
                     }
                 }
                 .contentShape(Rectangle())
@@ -217,15 +259,24 @@ struct ContentView: View {
                 .gesture(
                     MagnificationGesture()
                         .onChanged { value in
-                            zoomFactor = min(max(lastZoomFactor * value, 1), 10)
-                            camera.setZoom(factor: zoomFactor)
+                            // 以手势开始时设备实际变焦为基数，钳到设备可用范围
+                            if pinchBaseZoom == nil { pinchBaseZoom = camera.deviceZoomFactor }
+                            let target = (pinchBaseZoom ?? 1) * value
+                            camera.setZoom(factor: min(max(target, camera.zoomRange.lowerBound),
+                                                       camera.zoomRange.upperBound))
                         }
-                        .onEnded { _ in lastZoomFactor = zoomFactor }
+                        .onEnded { _ in pinchBaseZoom = nil }
                 )
             } else {
                 VStack(spacing: 12) {
                     Text("需要相机权限").foregroundColor(.white)
                     Text(camera.statusMessage).foregroundColor(.gray).font(.footnote)
+                    Button("打开设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .foregroundColor(.yellow)
                 }
                 .frame(width: width, height: height)
             }
@@ -279,28 +330,28 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private var focusOverlay: some View {
+    private func focusOverlay(width: CGFloat) -> some View {
         if let focusPoint {
-            HStack(spacing: 10) {
+            ZStack {
                 RoundedRectangle(cornerRadius: 2)
                     .stroke(Color.yellow, lineWidth: 1.5)
                     .frame(width: 72, height: 72)
                     .scaleEffect(focusScale)
                     .overlay(alignment: .top) {
                         if focusLocked {
-                            Text("自动曝光/自动对焦锁定")
+                            Text(camera.manualExposure ? "自动对焦锁定" : "自动曝光/自动对焦锁定")
                                 .font(.caption2.bold()).foregroundColor(.yellow)
                                 .offset(y: -20).fixedSize()
                         }
                     }
-                // 曝光小太阳（原生同款：对焦框旁竖滑杆）
+                // 曝光小太阳：对焦框旁，靠右边缘时换到左侧，点击区 44 宽
                 if !camera.manualExposure {
-                    // 原生小太阳：上下拖动调曝光补偿，太阳随之移动
                     Image(systemName: "sun.max.fill")
                         .font(.body).foregroundColor(.yellow)
-                        .frame(width: 36, height: 72)
+                        .frame(width: 44, height: 72)
                         .contentShape(Rectangle())
-                        .offset(y: CGFloat(-camera.exposureBias) * 14)
+                        .offset(x: focusPoint.x > width - 110 ? -62 : 62,
+                                y: CGFloat(-camera.exposureBias) * 14)
                         .gesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { value in
@@ -310,11 +361,21 @@ struct ContentView: View {
                                     camera.setExposureBias(min(max(bias, -2), 2))
                                     focusFadeTask?.cancel()
                                 }
-                                .onEnded { _ in biasDragStart = nil }
+                                .onEnded { _ in
+                                    biasDragStart = nil
+                                    focusFadeTask?.cancel()
+                                    focusFadeTask = Task {
+                                        try? await Task.sleep(nanoseconds: 1_600_000_000)
+                                        guard !Task.isCancelled else { return }
+                                        await MainActor.run {
+                                            if !focusLocked { focusPoint = nil }
+                                        }
+                                    }
+                                }
                         )
                 }
             }
-            .position(x: focusPoint.x + 20, y: focusPoint.y)
+            .position(x: focusPoint.x, y: focusPoint.y)
         }
     }
 
@@ -340,7 +401,7 @@ struct ContentView: View {
                 .contentShape(Rectangle())
             }
 
-            if camera.livePhotoAllowedNow {
+            if camera.livePhotoAllowedNow && camera.livePhotoSupported {
                 topIcon(camera.livePhotoOn ? "livephoto" : "livephoto.slash",
                         color: camera.livePhotoOn ? .yellow : .white) {
                     camera.livePhotoOn.toggle()
@@ -366,7 +427,8 @@ struct ContentView: View {
             // 计时器循环：关 -> 3s -> 10s（原生同款）
             Button {
                 camera.timerSeconds = camera.timerSeconds == 0 ? 3
-                    : (camera.timerSeconds == 3 ? 10 : 0)
+                    : (camera.timerSeconds == 3 ? 5
+                       : (camera.timerSeconds == 5 ? 10 : 0))
             } label: {
                 ZStack {
                     Image(systemName: "timer")
@@ -431,7 +493,13 @@ struct ContentView: View {
                                 .font(.title3.weight(selected ? .bold : .regular))
                                 .foregroundColor(selected ? .yellow : .white)
                             Spacer()
-                            if f.livePhotoAllowed {
+                            if f.isProRAW && !camera.proRAWSupported {
+                                Text("这颗镜头不支持")
+                                    .font(.caption).foregroundColor(.gray)
+                            } else if camera.isFrontCamera && f.targetMegapixels > 12 {
+                                Text("前置最高约18MP")
+                                    .font(.caption).foregroundColor(.gray)
+                            } else if f.livePhotoAllowed {
                                 Text("可实况")
                                     .font(.caption).foregroundColor(.gray)
                             }
@@ -442,6 +510,8 @@ struct ContentView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(f.isProRAW && !camera.proRAWSupported)
+                    .opacity(f.isProRAW && !camera.proRAWSupported ? 0.4 : 1)
 
                     if index < CaptureFormat.allCases.count - 1 {
                         Divider()
@@ -464,43 +534,29 @@ struct ContentView: View {
 
     // MARK: - 焦段钮（原生：取景框下方圆钮，选中变黄放大）
     private var lensBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 10) {
             if camera.isFrontCamera {
-                // 原生前置两圆钮：扩/缩视野、横置/竖置构图（快门上方）
-                frontButton(camera.frontWide
-                            ? "arrow.down.right.and.arrow.up.left"
-                            : "arrow.up.left.and.arrow.down.right",
-                            active: camera.frontWide) {
-                    camera.toggleFrontWide()
-                }
-                frontButton("rectangle.portrait.rotate", active: camera.frontLandscape) {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        camera.toggleFrontLandscape()
-                    }
-                }
+                // 前置两钮在取景框内（原生同款），这里留空保持布局
+                Color.clear.frame(height: 48)
             } else {
                 lensButton("0.5", active: camera.lens == .ultraWide) {
-                    zoomFactor = 1; lastZoomFactor = 1
-                    camera.switchLens(to: .ultraWide)
+                    camera.switchLens(to: .ultraWide, zoom: 1)
                 }
-                lensButton("1", active: camera.lens == .wide && zoomFactor < 1.9) {
-                    zoomFactor = 1; lastZoomFactor = 1
-                    camera.switchLens(to: .wide)
-                    camera.setZoom(factor: 1)
+                lensButton("1", active: camera.lens == .wide && camera.deviceZoomFactor < 1.9) {
+                    camera.switchLens(to: .wide, zoom: 1)
                 }
-                lensButton("2", active: camera.lens == .wide && zoomFactor >= 1.9) {
-                    if camera.lens != .wide { camera.switchLens(to: .wide) }
-                    zoomFactor = 2; lastZoomFactor = 2
-                    camera.setZoom(factor: 2)
+                lensButton("2", active: camera.lens == .wide && camera.deviceZoomFactor >= 1.9) {
+                    camera.switchLens(to: .wide, zoom: 2)
                 }
-                lensButton("4", active: camera.lens == .telephoto) {
-                    zoomFactor = 1; lastZoomFactor = 1
-                    camera.switchLens(to: .telephoto)
+                lensButton("4", active: camera.lens == .telephoto && camera.deviceZoomFactor < 1.9) {
+                    camera.switchLens(to: .telephoto, zoom: 1)
                 }
-                // 微距钮（原生自动微距的等效手动入口：切超广角近拍）
+                lensButton("8", active: camera.lens == .telephoto && camera.deviceZoomFactor >= 1.9) {
+                    camera.switchLens(to: .telephoto, zoom: 2)
+                }
+                // 微距钮（切超广角近拍）
                 Button {
-                    zoomFactor = 1; lastZoomFactor = 1
-                    camera.switchLens(to: .ultraWide)
+                    camera.switchLens(to: .ultraWide, zoom: 1)
                     camera.statusMessage = "微距：已切超广角，贴近主体拍"
                 } label: {
                     Image(systemName: "camera.macro")
@@ -508,9 +564,19 @@ struct ContentView: View {
                         .frame(width: 48, height: 48)
                         .contentShape(Rectangle())
                 }
+                .accessibilityLabel("微距")
             }
-            if !camera.isFrontCamera && zoomFactor > 1.05 {
-                Text(String(format: "%.1fx", zoomFactor))
+            if !camera.isFrontCamera {
+                let base: CGFloat = camera.lens == .ultraWide ? 0.5
+                    : (camera.lens == .telephoto ? 4 : 1)
+                let equivalent = base * camera.deviceZoomFactor
+                if abs(equivalent - round(equivalent)) > 0.05 {
+                    Text(String(format: "%.1fx", equivalent))
+                        .font(.footnote.bold()).foregroundColor(.yellow)
+                }
+            }
+            if burstCount > 0 {
+                Text("连拍 \(burstCount)")
                     .font(.footnote.bold()).foregroundColor(.yellow)
             }
         }
@@ -617,6 +683,8 @@ struct ContentView: View {
                             withAnimation(.easeOut(duration: 0.18)) { activeDial = kind }
                             selectedParam = kind
                             lastDialTick = -1
+                            dialStartFraction = nil
+                            dialStartAngle = nil
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         }
                         if let drag {
@@ -629,6 +697,8 @@ struct ContentView: View {
                     if activeDial == kind {
                         withAnimation(.easeIn(duration: 0.15)) { activeDial = nil }
                         lastDialEnd = Date()
+                        dialStartFraction = nil
+                        dialStartAngle = nil
                     }
                 }
         )
@@ -645,9 +715,17 @@ struct ContentView: View {
         guard location.y < dialCenterY - 6 else { return }
         let dx = Double(location.x - dialCenterX)
         let dy = Double(dialCenterY - location.y)
+        // 靠近圆心角度不稳，死区内不改值
+        guard hypot(dx, dy) > 28 else { return }
         var angle = atan2(dy, dx) * 180 / .pi // 右 0°、顶 90°、左 180°
         angle = min(max(angle, 0), 180)
-        let fraction = (180 - angle) / 180
+        // 增量调节：以进入半圆时的角度和当前值为起点，不跳变
+        if dialStartAngle == nil {
+            dialStartAngle = angle
+            dialStartFraction = dialFraction(kind)
+        }
+        let fraction = (dialStartFraction ?? 0)
+            + ((dialStartAngle ?? angle) - angle) / 180
         setDialFraction(kind: kind, fraction: fraction)
         let tick = Int(fraction * 24)
         if tick != lastDialTick {
@@ -681,23 +759,35 @@ struct ContentView: View {
         let f = min(max(fraction, 0), 1)
         switch kind {
         case .shutter:
+            if !camera.manualExposure {
+                camera.seedManualExposureFromActual()
+                camera.manualExposure = true
+                camera.formatDidChange()
+            }
             camera.shutterSeconds = pow(2, log2(1.0 / 8000.0) + f * (log2(1.0) - log2(1.0 / 8000.0)))
-            if !camera.manualExposure { camera.manualExposure = true }
             camera.applyManualSettings()
         case .iso:
+            if !camera.manualExposure {
+                camera.seedManualExposureFromActual()
+                camera.manualExposure = true
+                camera.formatDidChange()
+            }
             camera.iso = Float(pow(2, log2(25.0) + f * (log2(3200.0) - log2(25.0))))
-            if !camera.manualExposure { camera.manualExposure = true }
             camera.applyManualSettings()
         case .temperature:
+            if !camera.manualWhiteBalance {
+                camera.seedManualWhiteBalanceFromActual()
+                camera.manualWhiteBalance = true
+            }
             camera.colorTemperature = Float(2500 + f * 5500)
-            if !camera.manualWhiteBalance { camera.manualWhiteBalance = true }
             camera.applyManualSettings()
         case .exposure:
-            let manual = f >= 0.5
-            if manual != camera.manualExposure { camera.setManualExposure(manual) }
+            // 两档迟滞，中心附近不反复切换
+            if f > 0.58 && !camera.manualExposure { camera.setManualExposure(true) }
+            else if f < 0.42 && camera.manualExposure { camera.setManualExposure(false) }
         case .whiteBalance:
-            let manual = f >= 0.5
-            if manual != camera.manualWhiteBalance { camera.setManualWhiteBalance(manual) }
+            if f > 0.58 && !camera.manualWhiteBalance { camera.setManualWhiteBalance(true) }
+            else if f < 0.42 && camera.manualWhiteBalance { camera.setManualWhiteBalance(false) }
         }
     }
 
@@ -835,29 +925,46 @@ struct ContentView: View {
             }
             .frame(width: 88, height: 88)
             .contentShape(Circle())
+            .accessibilityLabel("快门")
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
+                    .onChanged { value in
+                        // 手指滑出快门区取消连拍
+                        if hypot(value.translation.width, value.translation.height) > 70 {
+                            burstTask?.cancel(); burstTask = nil
+                            pressStart = nil
+                            shutterPressed = false
+                            burstCount = 0
+                            return
+                        }
                         if pressStart == nil {
                             pressStart = Date()
                             shutterPressed = true
+                            burstCount = 0
                             burstTask = Task {
                                 try? await Task.sleep(nanoseconds: 450_000_000)
-                                guard !Task.isCancelled else { return }
-                                // 长按进入连拍，每 0.5 秒一张
+                                guard !Task.isCancelled, countdown == nil else { return }
+                                // 长按进入连拍，每 0.5 秒一张，显示计数
                                 while !Task.isCancelled {
-                                    await MainActor.run { triggerShutterFeedback(); camera.capturePhoto() }
+                                    await MainActor.run {
+                                        burstCount += 1
+                                        triggerShutterFeedback()
+                                        camera.capturePhoto()
+                                    }
                                     try? await Task.sleep(nanoseconds: 500_000_000)
                                 }
                             }
                         }
                     }
-                    .onEnded { _ in
+                    .onEnded { value in
                         let held = pressStart.map { Date().timeIntervalSince($0) } ?? 0
+                        let slidOut = hypot(value.translation.width,
+                                            value.translation.height) > 70
                         burstTask?.cancel(); burstTask = nil
                         pressStart = nil
                         shutterPressed = false
-                        if held < 0.45 {
+                        burstCount = 0
+                        if held < 0.45 && !slidOut {
                             shutterTapped()
                         }
                     }
@@ -870,7 +977,6 @@ struct ContentView: View {
                     flipRotation += 180
                 }
                 camera.toggleFrontCamera()
-                zoomFactor = 1; lastZoomFactor = 1
                 focusPoint = nil; focusLocked = false
             } label: {
                 Image(systemName: "arrow.triangle.2.circlepath.camera")
@@ -894,15 +1000,24 @@ struct ContentView: View {
     }
 
     private func shutterTapped() {
-        guard countdown == nil else { return }
+        // 倒数中再点快门取消倒数
+        if countdown != nil {
+            countdownTask?.cancel(); countdownTask = nil
+            countdown = nil
+            camera.statusMessage = "计时器已取消"
+            return
+        }
         if camera.timerSeconds > 0 {
-            Task {
+            countdownTask = Task {
                 for remaining in stride(from: camera.timerSeconds, through: 1, by: -1) {
+                    guard !Task.isCancelled else { return }
                     await MainActor.run { countdown = remaining }
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     countdown = nil
+                    countdownTask = nil
                     triggerShutterFeedback()
                     camera.capturePhoto()
                 }

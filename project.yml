@@ -12,8 +12,9 @@ targets:
     info:
       path: FlashCam/Info.plist
       properties:
-        CFBundleDisplayName: FlashCam
+        CFBundleDisplayName: 闪相机
         NSCameraUsageDescription: 拍照需要使用相机
+        NSMicrophoneUsageDescription: 实况照片录制声音需要使用麦克风
         NSPhotoLibraryAddUsageDescription: 把拍好的照片保存到相册
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
@@ -24,5 +25,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.flashcam.app
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"

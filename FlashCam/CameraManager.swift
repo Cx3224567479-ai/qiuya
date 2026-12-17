@@ -107,14 +107,26 @@ final class CameraManager: NSObject, ObservableObject {
     /// 前置横置构图（原生旋转钮：不用转手机，方形传感器裁横幅）
     @Published var frontLandscape = false
     /// 前置广视野（原生扩视野钮：缩到最广；关时是默认窄视野）。
-    /// 横置时自动开（广角全视野），切回竖置自动关（恢复窄档）。
+    /// 首次横置自动广角全视野、首次竖置窄档；之后竖/横各自记住手动选择。
     @Published var frontWide = false
+    private var frontWidePortrait = false
+    private var frontWideLandscape = true
+    /// 当前物理镜头变焦倍数与可用范围（界面捏合/倍率显示以此为准，不猜）
+    @Published var deviceZoomFactor: CGFloat = 1
+    @Published var zoomRange: ClosedRange<CGFloat> = 1...10
+    @Published var proRAWSupported = true
+    @Published var livePhotoSupported = true
     @Published var lastThumbnail: UIImage? = nil
 
     /// 预览层（界面赋值，用于点按坐标换算）；赋值后重套方向/镜像，
     /// 否则预览层晚于 session 配置就绪时，前置方向角没人套。
     weak var previewLayer: AVCaptureVideoPreviewLayer? {
-        didSet { sessionQueue.async { [weak self] in self?.applyConnectionSettings() } }
+        didSet {
+            sessionQueue.async { [weak self] in
+                self?.refreshRotationCoordinator()
+                self?.applyConnectionSettings()
+            }
+        }
     }
 
     /// 实况当前是否可用：HEIC 12MP 且 4:3
@@ -138,6 +150,27 @@ final class CameraManager: NSObject, ObservableObject {
 
     let flashTrigger: FlashTriggering = PlaceholderFlashTrigger()
 
+    override init() {
+        super.init()
+        // 设置持久化（原生保留设置同理）：格式/比例/实况/闪光/计时器重启不丢
+        let d = UserDefaults.standard
+        if let raw = d.string(forKey: "format"), let f = CaptureFormat(rawValue: raw) { format = f }
+        if let raw = d.string(forKey: "aspect"), let a = AspectRatio(rawValue: raw) { aspect = a }
+        livePhotoOn = d.bool(forKey: "livePhotoOn")
+        flashMode = d.bool(forKey: "flashOn") ? .on : .off
+        timerSeconds = d.integer(forKey: "timerSeconds")
+        if format.isProRAW { aspect = .fourThree }
+    }
+
+    func persistSettings() {
+        let d = UserDefaults.standard
+        d.set(format.rawValue, forKey: "format")
+        d.set(aspect.rawValue, forKey: "aspect")
+        d.set(livePhotoOn, forKey: "livePhotoOn")
+        d.set(flashMode == .on, forKey: "flashOn")
+        d.set(timerSeconds, forKey: "timerSeconds")
+    }
+
     // MARK: - 内部
     let session = AVCaptureSession()
     private let photoOutput = AVCapturePhotoOutput()
@@ -154,7 +187,27 @@ final class CameraManager: NSObject, ObservableObject {
         var landscape = false
         var isProRAW = false
         var isFallbackRetry = false
+        var flashRequested = false
+        var degradedNote = ""
+        var snapshot: CaptureSnapshot? = nil
     }
+
+    /// 按下快门瞬间的设置快照：等对焦期间改设置不影响这一张
+    struct CaptureSnapshot {
+        var format: CaptureFormat
+        var aspect: AspectRatio
+        var flashMode: AVCaptureDevice.FlashMode
+        var livePhotoOn: Bool
+        var isFrontCamera: Bool
+        var frontLandscape: Bool
+        var manualExposure: Bool
+    }
+
+    private var isConfigured = false
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservers: [NSKeyValueObservation] = []
+    private var previewAngle: CGFloat = 90
+    private var captureAngle: CGFloat = 90
 
     var currentDevice: AVCaptureDevice? { videoInput?.device }
 
@@ -181,16 +234,24 @@ final class CameraManager: NSObject, ObservableObject {
     private func configureAndStart() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            if self.isConfigured {
+                if !self.session.isRunning { self.session.startRunning() }
+                DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+                return
+            }
+            self.isConfigured = true
             self.session.beginConfiguration()
             // 24/48MP 高分辨率拍摄必须用 .photo 预设
             self.session.sessionPreset = .photo
 
-            if let device = self.makeDevice(for: .wide),
+            if let device = self.makeDevice(for: .wide, front: false),
                let input = try? AVCaptureDeviceInput(device: device),
                self.session.canAddInput(input) {
                 self.session.addInput(input)
                 self.videoInput = input
             }
+            // 实况照片带声音（原生同款）：加麦克风输入，没权限就无声降级
+            self.addAudioInputIfAuthorized()
 
             if self.session.canAddOutput(self.photoOutput) {
                 self.session.addOutput(self.photoOutput)
@@ -198,38 +259,99 @@ final class CameraManager: NSObject, ObservableObject {
             self.configurePhotoOutput()
             self.session.commitConfiguration()
             self.refreshFlashSupport()
+            self.refreshRotationCoordinator()
             self.applyConnectionSettings()
             self.session.startRunning()
             DispatchQueue.main.async {
                 self.isRunning = self.session.isRunning
                 self.startActualValuePolling()
+                self.observeSessionInterruptions()
             }
         }
     }
 
-    private func makeDevice(for lens: LensKind) -> AVCaptureDevice? {
-        if isFrontCamera {
+    private func addAudioInputIfAuthorized() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            if let mic = AVCaptureDevice.default(for: .audio),
+               let input = try? AVCaptureDeviceInput(device: mic),
+               session.canAddInput(input) {
+                session.addInput(input)
+            }
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                guard granted, let self else { return }
+                self.sessionQueue.async {
+                    self.session.beginConfiguration()
+                    self.addAudioInputIfAuthorized()
+                    self.session.commitConfiguration()
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private var interruptionObservers: [NSObjectProtocol] = []
+    private func observeSessionInterruptions() {
+        guard interruptionObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        interruptionObservers.append(center.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification,
+            object: session, queue: .main) { [weak self] _ in
+            self?.isRunning = false
+        })
+        interruptionObservers.append(center.addObserver(
+            forName: AVCaptureSession.interruptionEndedNotification,
+            object: session, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async {
+                if !self.session.isRunning { self.session.startRunning() }
+                self.applyConnectionSettings()
+                DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+            }
+        })
+        interruptionObservers.append(center.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: session, queue: .main) { [weak self] note in
+            guard let self else { return }
+            self.statusMessage = "相机中断，正在恢复"
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.5) {
+                if !self.session.isRunning { self.session.startRunning() }
+                DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+            }
+        })
+    }
+
+    private func makeDevice(for lens: LensKind, front: Bool) -> AVCaptureDevice? {
+        if front {
             // iPhone 17 前置是方形传感器，API 里是 .builtInUltraWideCamera；
             // 按旧前置 .builtInWideAngleCamera 取会拿到兼容格式，比例/FOV 都不对。
             return AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .front)
                 ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
         }
+        // 后置不静默回退主摄：目标镜头不存在就失败并明示，不假装切成功
         return AVCaptureDevice.default(lens.deviceType, for: .video, position: .back)
-            ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
     }
 
-    /// 翻转相机（原生同款）
+    /// 翻转相机（原生同款）：成功后才发布前后状态，失败不假装切成功
     func toggleFrontCamera() {
-        isFrontCamera.toggle()
-        switchLens(to: lens)
+        switchLens(to: lens, front: !isFrontCamera, zoom: 1)
     }
 
     /// 配置照片输出：只开当前格式真正需要的功能，其余明确关掉。
     /// 旧版 ProRAW/实况/深度/人像遮罩全开，超广角+闪光时管线超载，
     /// 真机报 Cannot Record（-11803）；且换镜头后旧功能的 enabled 残留不关，
     /// settings 里再请求当前镜头不支持的深度/遮罩也会失败。
-    private func configurePhotoOutput() {
-        photoOutput.maxPhotoQualityPrioritization = .quality
+    private func configurePhotoOutput(front: Bool? = nil) {
+        let front = front ?? isFrontCamera
+        // 手动快门/ISO 时必须用 .speed：.quality/.balanced 多帧融合会覆盖手动值
+        // （Apple WWDC26 明说）；自动时 .quality 保画质与 18MP 融合图
+        photoOutput.maxPhotoQualityPrioritization = manualExposure ? .speed : .quality
+        DispatchQueue.main.async {
+            self.proRAWSupported = self.photoOutput.isAppleProRAWSupported
+            self.livePhotoSupported = self.photoOutput.isLivePhotoCaptureSupported
+        }
         photoOutput.isAppleProRAWEnabled =
             format.isProRAW && photoOutput.isAppleProRAWSupported
         photoOutput.isLivePhotoCaptureEnabled =
@@ -237,9 +359,9 @@ final class CameraManager: NSObject, ObservableObject {
         // 前置输入是方形超广角、不是 TrueDepth，深度/人像遮罩在前置明确关掉，
         // 避免 supported 为真但管线无数据报 Cannot Record
         photoOutput.isDepthDataDeliveryEnabled =
-            !isFrontCamera && format == .heic12 && photoOutput.isDepthDataDeliverySupported
+            !front && format == .heic12 && photoOutput.isDepthDataDeliverySupported
         photoOutput.isPortraitEffectsMatteDeliveryEnabled =
-            !isFrontCamera && format == .heic12
+            !front && format == .heic12
             && photoOutput.isPortraitEffectsMatteDeliverySupported
         // 请求当前镜头支持的最大尺寸（不按原生相机的 1x 限制自我阉割）
         if let device = currentDevice,
@@ -251,26 +373,69 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: - 镜头切换
-    func switchLens(to newLens: LensKind) {
+    /// 目标镜头 + 目标变焦一个串行事务：换输入后再对新设备设变焦，
+    /// 不会出现变焦加到旧镜头、界面与实际焦段不一致。成功后才发布状态。
+    func switchLens(to newLens: LensKind, front: Bool? = nil, zoom: CGFloat = 1) {
+        let targetFront = front ?? isFrontCamera
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.makeDevice(for: newLens),
-                  let newInput = try? AVCaptureDeviceInput(device: device) else { return }
+            guard let self else { return }
+            guard let device = self.makeDevice(for: newLens, front: targetFront),
+                  let newInput = try? AVCaptureDeviceInput(device: device) else {
+                DispatchQueue.main.async { self.statusMessage = "这颗镜头不可用" }
+                return
+            }
             self.session.beginConfiguration()
             if let old = self.videoInput { self.session.removeInput(old) }
-            if self.session.canAddInput(newInput) {
-                self.session.addInput(newInput)
-                self.videoInput = newInput
-            } else if let old = self.videoInput {
-                self.session.addInput(old)
+            guard self.session.canAddInput(newInput) else {
+                if let old = self.videoInput { self.session.addInput(old) }
+                self.session.commitConfiguration()
+                DispatchQueue.main.async { self.statusMessage = "镜头切换失败" }
+                return
             }
-            if self.isFrontCamera { self.applyFrontDynamicAspect(to: device) }
-            self.configurePhotoOutput()
+            self.session.addInput(newInput)
+            self.videoInput = newInput
+            // 前置设 activeFormat 后 preset 变 inputPriority；回后置必须恢复 .photo，
+            // 否则后置格式不再按照片预设配，高清/实况/深度支持悄悄变差
+            self.session.sessionPreset = targetFront ? .inputPriority : .photo
+            if targetFront { self.applyFrontDynamicAspect(to: device) }
+            self.configurePhotoOutput(front: targetFront)
             self.session.commitConfiguration()
+            // 对新设备设目标变焦（前置按广/窄档，后置按焦段钮目标）
+            if targetFront {
+                self.applyFrontZoom(animated: false)
+            } else {
+                self.applyZoom(to: device, factor: zoom)
+            }
             self.refreshFlashSupport()
+            self.refreshRotationCoordinator()
             self.applyConnectionSettings()
             self.applyManualSettings()
-            if self.isFrontCamera { self.applyFrontZoom(animated: false) }
-            DispatchQueue.main.async { self.lens = newLens }
+            self.publishZoomState()
+            DispatchQueue.main.async {
+                self.lens = newLens
+                self.isFrontCamera = targetFront
+            }
+        }
+    }
+
+    private func applyZoom(to device: AVCaptureDevice, factor: CGFloat) {
+        do {
+            try device.lockForConfiguration()
+            device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor),
+                                         device.maxAvailableVideoZoomFactor)
+            device.unlockForConfiguration()
+        } catch {
+            print("[Camera] 变焦设置失败: \(error)")
+        }
+    }
+
+    private func publishZoomState() {
+        guard let device = currentDevice else { return }
+        let factor = device.videoZoomFactor
+        let range = device.minAvailableVideoZoomFactor...device.maxAvailableVideoZoomFactor
+        DispatchQueue.main.async {
+            self.deviceZoomFactor = factor
+            self.zoomRange = range
         }
     }
 
@@ -279,8 +444,8 @@ final class CameraManager: NSObject, ObservableObject {
     func toggleFrontLandscape() {
         guard isFrontCamera else { return }
         frontLandscape.toggle()
-        frontWide = frontLandscape
-        if frontLandscape { livePhotoOn = false }
+        // 竖/横各自记住广窄：首次横置广、竖置窄，手动改过后往返不丢失
+        frontWide = frontLandscape ? frontWideLandscape : frontWidePortrait
         aspectDidChange()
         // 与 aspectDidChange 同在 sessionQueue 串行执行，排在其后：
         // 先重配动态宽高比，再平滑变焦到广/窄档
@@ -291,6 +456,8 @@ final class CameraManager: NSObject, ObservableObject {
     func toggleFrontWide() {
         guard isFrontCamera else { return }
         frontWide.toggle()
+        if frontLandscape { frontWideLandscape = frontWide }
+        else { frontWidePortrait = frontWide }
         sessionQueue.async { [weak self] in self?.applyFrontZoom(animated: true) }
     }
 
@@ -303,11 +470,13 @@ final class CameraManager: NSObject, ObservableObject {
         do {
             try device.lockForConfiguration()
             if animated {
-                device.ramp(toVideoZoomFactor: target, withRate: 4.0)
+                // rate 是每秒 2 的幂次，1.25 倍档位差用 1.2 约 0.27 秒平滑走完
+                device.ramp(toVideoZoomFactor: target, withRate: 1.2)
             } else {
                 device.videoZoomFactor = target
             }
             device.unlockForConfiguration()
+            publishZoomState()
         } catch {
             print("[Camera] 前置视野切换失败: \(error)")
         }
@@ -325,6 +494,8 @@ final class CameraManager: NSObject, ObservableObject {
             self.refreshFlashSupport()
             self.applyConnectionSettings()
             self.applyManualSettings()
+            // 换 activeFormat 后重套广/窄档，防变焦被系统重置与图标脱节
+            self.applyFrontZoom(animated: false)
         }
     }
 
@@ -391,26 +562,59 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 预览与成片方向：不能写死 90 度——前置（尤其 iPhone 17 方形传感器）
-    /// 与后置的传感器朝向不同，写死会让前置预览/成片转错方向。
-    /// 用系统 RotationCoordinator 按当前镜头分别算预览角与成片角（原生同款）；
-    /// 预览前置镜像（照镜子），成片不镜像。每次换输入连接都会重建，必须重新套。
-    private func applyConnectionSettings() {
-        var previewAngle: CGFloat = 90
-        // 成片角保持旧值 90：iPhone 17 前置传感器竖装，但 AVCapturePhotoOutput
-        // 默认做 sensor orientation compensation，把成片转回旧前置的横向+EXIF，
-        // Apple 文档明确说保持以前的 rotation 值即可；再套 coordinator 成片角会转错。
-        let captureAngle: CGFloat = 90
-        if let device = currentDevice {
+    /// 长期持有 RotationCoordinator 并监听角度（Apple AVCam 同款做法）：
+    /// 物理旋转手机时预览/成片方向实时跟随，不只在切镜头时算一次。
+    /// coordinator 绑定单个设备，换镜头重建；预览角在主队列更新。
+    private func refreshRotationCoordinator() {
+        guard let device = currentDevice else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             let coordinator = AVCaptureDevice.RotationCoordinator(
-                device: device, previewLayer: previewLayer)
-            previewAngle = coordinator.videoRotationAngleForHorizonLevelPreview
+                device: device, previewLayer: self.previewLayer)
+            self.rotationCoordinator = coordinator
+            self.previewAngle = coordinator.videoRotationAngleForHorizonLevelPreview
+            self.captureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+            self.rotationObservers = [
+                coordinator.observe(\.videoRotationAngleForHorizonLevelPreview,
+                                    options: [.new]) { [weak self] _, change in
+                    guard let self, let angle = change.newValue else { return }
+                    self.previewAngle = angle
+                    if let connection = self.previewLayer?.connection {
+                        Self.configure(connection, mirrored: self.isFrontCamera, angle: angle)
+                    }
+                },
+                coordinator.observe(\.videoRotationAngleForHorizonLevelCapture,
+                                    options: [.new]) { [weak self] _, change in
+                    guard let self, let angle = change.newValue else { return }
+                    self.captureAngle = angle
+                },
+            ]
+            if let connection = self.previewLayer?.connection {
+                Self.configure(connection, mirrored: self.isFrontCamera, angle: self.previewAngle)
+            }
+        }
+    }
+
+    /// 预览与成片方向。预览角用 coordinator；成片角分三种：
+    /// - 后置：coordinator 成片角（竖握 90°，横握随重力）。
+    /// - 前置 HEIC：系统传感器方向补偿把成片转回旧前置朝向（WWDC26-341：
+    ///   保持旧 rotation 值），旧值 = coordinator 角 + 90°。
+    /// - 前置 ProRAW：补偿从不用于 ProRAW，直接用 coordinator 成片角。
+    /// 预览前置镜像（照镜子），成片不镜像。
+    private func applyConnectionSettings(snapshot: CaptureSnapshot? = nil) {
+        let front = snapshot?.isFrontCamera ?? isFrontCamera
+        let isProRAW = snapshot?.format.isProRAW ?? format.isProRAW
+        let angle: CGFloat
+        if front && !isProRAW {
+            angle = (captureAngle + 90).truncatingRemainder(dividingBy: 360)
+        } else {
+            angle = captureAngle
         }
         if let connection = previewLayer?.connection {
-            Self.configure(connection, mirrored: isFrontCamera, angle: previewAngle)
+            Self.configure(connection, mirrored: front, angle: previewAngle)
         }
         if let connection = photoOutput.connection(with: .video) {
-            Self.configure(connection, mirrored: false, angle: captureAngle)
+            Self.configure(connection, mirrored: false, angle: angle)
         }
     }
 
@@ -428,13 +632,13 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - 点按对焦
     /// point 为取景器坐标系（0~1）的对焦点
     func focus(at point: CGPoint) {
-        guard let device = currentDevice else { return }
-        sessionQueue.async {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
             do {
                 try device.lockForConfiguration()
                 if device.isFocusPointOfInterestSupported {
                     device.focusPointOfInterest = point
-                    device.focusMode = .autoFocus
+                    device.focusMode = .continuousAutoFocus
                 }
                 if device.isExposurePointOfInterestSupported, !self.manualExposure {
                     device.exposurePointOfInterest = point
@@ -458,8 +662,8 @@ final class CameraManager: NSObject, ObservableObject {
     func lockFocusExposure(atLayerPoint point: CGPoint, in size: CGSize) {
         let devicePoint = previewLayer?.captureDevicePointConverted(fromLayerPoint: point)
             ?? CGPoint(x: point.x / max(size.width, 1), y: point.y / max(size.height, 1))
-        guard let device = currentDevice else { return }
-        sessionQueue.async {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
             do {
                 try device.lockForConfiguration()
                 if device.isFocusPointOfInterestSupported {
@@ -481,8 +685,9 @@ final class CameraManager: NSObject, ObservableObject {
     /// 曝光补偿小太阳（自动曝光时有效，原生同款）
     func setExposureBias(_ bias: Float) {
         exposureBias = bias
-        guard let device = currentDevice, !manualExposure else { return }
-        sessionQueue.async {
+        guard !manualExposure else { return }
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
             do {
                 try device.lockForConfiguration()
                 let clamped = min(max(bias, device.minExposureTargetBias),
@@ -497,29 +702,43 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - 手动参数
     func applyManualSettings() {
-        guard let device = currentDevice else { return }
         // 同步快照当前意图再异步执行：滑杆拖动会连发 apply，
         // 若在队列里才读 @Published，快速切自动时旧任务可能读到新值/新任务读到旧值，状态打架
+        // 设备在队列里读当前镜头，切镜头瞬间不会落到旧设备
         let manualExp = manualExposure
         let shutter = shutterSeconds
         let isoValue = iso
         let manualWB = manualWhiteBalance
         let temperature = colorTemperature
+        let bias = exposureBias
         sessionQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, let device = self.currentDevice else { return }
             do {
                 try device.lockForConfiguration()
                 // 曝光：手动快门 + ISO，或连续自动
                 if manualExp {
                     if device.isExposureModeSupported(.custom) {
-                        let duration = CMTime(seconds: shutter, preferredTimescale: 1_000_000)
+                        // 快门按当前镜头格式范围钳制，越界调用可能抛不可捕获异常
+                        let minS = CMTimeGetSeconds(device.activeFormat.minExposureDuration)
+                        let maxS = CMTimeGetSeconds(device.activeFormat.maxExposureDuration)
+                        let clampedShutter = min(max(shutter, minS.isFinite ? minS : shutter),
+                                                 maxS.isFinite && maxS > 0 ? maxS : shutter)
+                        let duration = CMTime(seconds: clampedShutter, preferredTimescale: 1_000_000)
                         let clampedISO = min(max(isoValue, device.activeFormat.minISO),
                                              device.activeFormat.maxISO)
                         device.setExposureModeCustom(duration: duration, iso: clampedISO,
                                                      completionHandler: nil)
+                        DispatchQueue.main.async {
+                            self.shutterSeconds = clampedShutter
+                            self.iso = clampedISO
+                        }
                     }
                 } else if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
+                    // 切镜头/切回自动后重套曝光补偿，不丢小太阳的值
+                    let clampedBias = min(max(bias, device.minExposureTargetBias),
+                                          device.maxExposureTargetBias)
+                    device.setExposureTargetBias(clampedBias, completionHandler: nil)
                 }
                 // 白平衡：手动色温锁定，或连续自动
                 if manualWB {
@@ -545,14 +764,31 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    /// 进入手动曝光前用实际值初始化，避免另一个参数跳回旧值
+    func seedManualExposureFromActual() {
+        if actualShutterSeconds.isFinite, actualShutterSeconds > 0 {
+            shutterSeconds = min(max(actualShutterSeconds, 1.0 / 8000.0), 1.0)
+        }
+        if actualISO.isFinite, actualISO > 0 { iso = actualISO }
+    }
+
+    func seedManualWhiteBalanceFromActual() {
+        if actualColorTemperature.isFinite, actualColorTemperature > 0 {
+            colorTemperature = min(max(actualColorTemperature, 2500), 8000)
+        }
+    }
+
     /// 显式切曝光自动/手动（界面按钮用，立即生效）
     func setManualExposure(_ manual: Bool) {
+        if manual && !manualExposure { seedManualExposureFromActual() }
         manualExposure = manual
         applyManualSettings()
+        formatDidChange() // 质量优先档随手动/自动切换（.speed/.quality）
     }
 
     /// 显式切白平衡自动/手动（界面按钮用，立即生效）
     func setManualWhiteBalance(_ manual: Bool) {
+        if manual && !manualWhiteBalance { seedManualWhiteBalanceFromActual() }
         manualWhiteBalance = manual
         applyManualSettings()
     }
@@ -563,8 +799,9 @@ final class CameraManager: NSObject, ObservableObject {
         actualValueTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self, let device = self.currentDevice else { return }
             if !self.manualExposure {
-                self.actualShutterSeconds = CMTimeGetSeconds(device.exposureDuration)
-                self.actualISO = device.iso
+                let s = CMTimeGetSeconds(device.exposureDuration)
+                if s.isFinite, s > 0 { self.actualShutterSeconds = s }
+                if device.iso.isFinite, device.iso > 0 { self.actualISO = device.iso }
             }
             if !self.manualWhiteBalance {
                 // 设备刚启动/切镜头时 gains 可能为 0 或越界，直接换算会抛异常崩溃，先钳制到合法范围
@@ -583,26 +820,45 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - 变焦
     func setZoom(factor: CGFloat) {
-        guard let device = currentDevice else { return }
-        sessionQueue.async {
-            do {
-                try device.lockForConfiguration()
-                device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
-                device.unlockForConfiguration()
-            } catch {
-                print("[Camera] 变焦失败: \(error)")
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            self.applyZoom(to: device, factor: factor)
+            self.publishZoomState()
+            // 前置捏合后同步广/窄图标：接近最小判广，接近 1.25 倍判窄
+            if self.isFrontCamera {
+                let wide = device.minAvailableVideoZoomFactor
+                let actual = device.videoZoomFactor
+                DispatchQueue.main.async {
+                    if abs(actual - wide) < 0.02 {
+                        self.frontWide = true
+                        if self.frontLandscape { self.frontWideLandscape = true }
+                        else { self.frontWidePortrait = true }
+                    } else if abs(actual - wide * 1.25) < 0.02 {
+                        self.frontWide = false
+                        if self.frontLandscape { self.frontWideLandscape = false }
+                        else { self.frontWidePortrait = false }
+                    }
+                }
             }
         }
     }
 
     // MARK: - 拍照（核心时序：等对焦停稳 -> 引闪钩子 -> 曝光）
     func capturePhoto() {
+        // 按下瞬间快照设置，等对焦期间改设置不影响这一张
+        let snapshot = CaptureSnapshot(
+            format: format, aspect: aspect, flashMode: flashMode,
+            livePhotoOn: livePhotoOn, isFrontCamera: isFrontCamera,
+            frontLandscape: frontLandscape, manualExposure: manualExposure)
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.currentDevice else { return }
+            guard let self, let device = self.currentDevice else {
+                DispatchQueue.main.async { self?.statusMessage = "相机未就绪" }
+                return
+            }
             self.waitForFocusToSettle(device: device) {
                 // 对焦已停稳，曝光即将开始：引闪钩子在这里调用
                 self.flashTrigger.triggerFlash()
-                self.performCapture()
+                self.performCapture(snapshot: snapshot)
             }
         }
     }
@@ -624,15 +880,15 @@ final class CameraManager: NSObject, ObservableObject {
     /// 闪光看 supportedFlashModes、深度/遮罩看 supported+enabled、实况看 supported+enabled+未挂起、
     /// 尺寸只从 activeFormat.supportedMaxPhotoDimensions 里挑且不超过输出上限、编码看可用列表。
     /// isFallbackRetry 为安全重拍：HEIC、关闪光、balanced、无实况/深度/遮罩、12MP 尺寸。
-    private func performCapture(isFallbackRetry: Bool = false) {
+    private func performCapture(snapshot: CaptureSnapshot, isFallbackRetry: Bool = false, degradedNote: String = "") {
         // 拍照前再套一次方向/镜像，防止换镜头后连接重建把前置方向冲掉
-        applyConnectionSettings()
+        applyConnectionSettings(snapshot: snapshot)
         // Cannot Record（-11803）常见于 session 没在跑/管线没数据，先确保在跑
         guard session.isRunning else {
             session.startRunning()
             if !isFallbackRetry {
                 sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    self?.performCapture(isFallbackRetry: true)
+                    self?.performCapture(snapshot: snapshot, isFallbackRetry: true, degradedNote: degradedNote)
                 }
             } else {
                 DispatchQueue.main.async {
@@ -642,9 +898,9 @@ final class CameraManager: NSObject, ObservableObject {
             return
         }
 
-        let effectiveFormat: CaptureFormat = isFallbackRetry ? .heic12 : format
+        let effectiveFormat: CaptureFormat = isFallbackRetry ? .heic12 : snapshot.format
         // 闪光钳制：不支持强制开的镜头自动降为关并明示
-        var effectiveFlash = flashMode
+        var effectiveFlash = snapshot.flashMode
         if effectiveFlash == .on, !photoOutput.supportedFlashModes.contains(.on) {
             effectiveFlash = .off
             DispatchQueue.main.async {
@@ -663,7 +919,7 @@ final class CameraManager: NSObject, ObservableObject {
                 DispatchQueue.main.async {
                     self.statusMessage = "这颗镜头不支持 ProRAW，已改用 HEIC 安全设置重拍"
                 }
-                performCapture(isFallbackRetry: true)
+                performCapture(snapshot: snapshot, isFallbackRetry: true, degradedNote: "这颗镜头不支持 ProRAW，已改 HEIC")
                 return
             }
             settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
@@ -677,13 +933,16 @@ final class CameraManager: NSObject, ObservableObject {
         if effectiveFormat == .heic12, !isFallbackRetry {
             // 深度/人像遮罩是附加信息：当前镜头真支持且已启用才请求；
             // 闪光开时不带（超广角微距+闪光+深度是 Cannot Record 的高危组合）
-            if effectiveFlash == .off,
+            var depthRequested = false
+            if effectiveFlash == .off, !snapshot.isFrontCamera,
                photoOutput.isDepthDataDeliverySupported,
                photoOutput.isDepthDataDeliveryEnabled {
                 settings.isDepthDataDeliveryEnabled = true
                 settings.embedsDepthDataInPhoto = true
+                depthRequested = true
             }
-            if effectiveFlash == .off,
+            // 嵌入人像遮罩必须同时嵌入深度
+            if depthRequested,
                photoOutput.isPortraitEffectsMatteDeliverySupported,
                photoOutput.isPortraitEffectsMatteDeliveryEnabled {
                 settings.isPortraitEffectsMatteDeliveryEnabled = true
@@ -692,7 +951,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
 
         settings.flashMode = effectiveFlash
-        settings.photoQualityPrioritization = isFallbackRetry ? .balanced : .quality
+        settings.photoQualityPrioritization = snapshot.manualExposure ? .speed : (isFallbackRetry ? .balanced : .quality)
         let dimensions = chosenDimensions(for: effectiveFormat)
         // 输出上限必须罩得住本次请求尺寸，否则先抬上限再拍
         let outputMax = photoOutput.maxPhotoDimensions
@@ -701,11 +960,13 @@ final class CameraManager: NSObject, ObservableObject {
             session.beginConfiguration()
             photoOutput.maxPhotoDimensions = dimensions
             session.commitConfiguration()
-            applyConnectionSettings()
+            applyConnectionSettings(snapshot: snapshot)
         }
         settings.maxPhotoDimensions = dimensions
 
-        let wantsLive = !isFallbackRetry && livePhotoOn && livePhotoAllowedNow
+        let liveAllowed = snapshot.format.livePhotoAllowed && snapshot.aspect == .fourThree
+            && !(snapshot.isFrontCamera && snapshot.frontLandscape)
+        let wantsLive = !isFallbackRetry && snapshot.livePhotoOn && liveAllowed
             && photoOutput.isLivePhotoCaptureSupported
             && photoOutput.isLivePhotoCaptureEnabled
             && !photoOutput.isLivePhotoCaptureSuspended
@@ -717,9 +978,10 @@ final class CameraManager: NSObject, ObservableObject {
 
         pendingCaptures[settings.uniqueID] = PendingCapture(
             photoData: nil, liveMovieURL: settings.livePhotoMovieFileURL,
-            expectsLiveMovie: wantsLive, aspect: aspect,
-            landscape: isFrontCamera && frontLandscape,
-            isProRAW: effectiveFormat.isProRAW, isFallbackRetry: isFallbackRetry)
+            expectsLiveMovie: wantsLive, aspect: snapshot.aspect,
+            landscape: snapshot.isFrontCamera && snapshot.frontLandscape,
+            isProRAW: effectiveFormat.isProRAW, isFallbackRetry: isFallbackRetry,
+            flashRequested: effectiveFlash == .on, degradedNote: degradedNote, snapshot: snapshot)
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
@@ -737,23 +999,28 @@ final class CameraManager: NSObject, ObservableObject {
         return "\(reason)（错误码 \(nsError.code)）"
     }
 
-    /// 按目标像素数从当前镜头支持的尺寸里挑最接近的一档
+    /// 按档位挑尺寸：12 档选不大于约 14MP 的最大一档（避开 deferred-only 24MP），
+    /// 48 档选不大于约 52MP 的最大一档；没有合适档时取最接近的可用档。
+    /// 尺寸只是请求，系统可降级，实际像素保存后回显。
     private func chosenDimensions(for format: CaptureFormat) -> CMVideoDimensions {
         guard let device = currentDevice else { return photoOutput.maxPhotoDimensions }
         let supported = device.activeFormat.supportedMaxPhotoDimensions
         guard !supported.isEmpty else { return photoOutput.maxPhotoDimensions }
-        let target = format.targetMegapixels * 1_000_000
-        return supported.min(by: {
-            abs(Double($0.width) * Double($0.height) - target)
-                < abs(Double($1.width) * Double($1.height) - target)
-        }) ?? photoOutput.maxPhotoDimensions
+        func area(_ d: CMVideoDimensions) -> Double { Double(d.width) * Double(d.height) }
+        let sorted = supported.sorted { area($0) < area($1) }
+        if format.targetMegapixels <= 12 {
+            return sorted.last { area($0) <= 14_000_000 } ?? sorted.first!
+        }
+        return sorted.last { area($0) <= 52_000_000 } ?? sorted.last!
     }
 
     /// 把 HEIC 数据按竖屏宽高比居中裁切并重新编码（保留元数据，方向归一）
     static func croppedHEICData(_ data: Data, aspect: AspectRatio,
                                 landscape: Bool = false) -> Data? {
         guard let image = UIImage(data: data) else { return nil }
-        let size = image.size // 已含方向
+        // 像素尺寸（含方向），不用 point 尺寸，避免 renderer 按屏幕 scale 放大
+        let size = CGSize(width: image.size.width * image.scale,
+                          height: image.size.height * image.scale)
         let targetRatio = aspect.frameRatio(landscape: landscape)
         // 已是目标比例（如前置动态宽高比裁好的）直接用原图，不重复裁切重编码
         if abs(size.width / size.height - targetRatio) < 0.01 { return nil }
@@ -765,9 +1032,13 @@ final class CameraManager: NSObject, ObservableObject {
         }
         let origin = CGPoint(x: (size.width - cropSize.width) / 2,
                              y: (size.height - cropSize.height) / 2)
-        let renderer = UIGraphicsImageRenderer(size: cropSize)
+        let rendererFormat = UIGraphicsImageRendererFormat()
+        rendererFormat.scale = 1
+        rendererFormat.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: cropSize, format: rendererFormat)
         let cropped = renderer.image { _ in
-            image.draw(at: CGPoint(x: -origin.x, y: -origin.y))
+            image.draw(in: CGRect(x: -origin.x, y: -origin.y,
+                                  width: size.width, height: size.height))
         }
         guard let cgImage = cropped.cgImage else { return nil }
         let out = NSMutableData()
@@ -778,8 +1049,8 @@ final class CameraManager: NSObject, ObservableObject {
            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
             properties = props
             properties[kCGImagePropertyOrientation] = 1
-            properties[kCGImagePropertyPixelWidth] = Int(cropSize.width)
-            properties[kCGImagePropertyPixelHeight] = Int(cropSize.height)
+            properties[kCGImagePropertyPixelWidth] = cgImage.width
+            properties[kCGImagePropertyPixelHeight] = cgImage.height
         }
         CGImageDestinationAddImage(dest, cgImage, properties as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
@@ -787,12 +1058,13 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: - 保存到相册
-    private func saveToLibrary(photoData: Data, liveMovieURL: URL?) {
+    private func saveToLibrary(photoData: Data, liveMovieURL: URL?, degradedNote: String = "") {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
                     self?.statusMessage = "没有相册权限，照片没保存"
                 }
+                if let liveMovieURL { try? FileManager.default.removeItem(at: liveMovieURL) }
                 return
             }
             PHPhotoLibrary.shared().performChanges {
@@ -805,9 +1077,10 @@ final class CameraManager: NSObject, ObservableObject {
             } completionHandler: { [weak self] success, error in
                 DispatchQueue.main.async {
                     if success {
-                        self?.statusMessage = "已保存到相册"
-                        if let image = UIImage(data: photoData) {
-                            let mp = Double(image.size.width * image.size.height) / 1_000_000
+                        self?.statusMessage = degradedNote.isEmpty
+                            ? "已保存到相册" : "已保存到相册（\(degradedNote)）"
+                        if let image = UIImage(data: photoData), let cg = image.cgImage {
+                            let mp = Double(cg.width * cg.height) / 1_000_000
                             self?.lastSavedInfo = String(format: "实际保存约 %.0fMP", mp)
                         }
                     } else {
@@ -825,7 +1098,7 @@ final class CameraManager: NSObject, ObservableObject {
         guard let pending = pendingCaptures[id], let data = pending.photoData else { return }
         if pending.expectsLiveMovie && !pending.liveMovieDone { return }
         pendingCaptures[id] = nil
-        saveToLibrary(photoData: data, liveMovieURL: pending.expectsLiveMovie ? pending.liveMovieURL : nil)
+        saveToLibrary(photoData: data, liveMovieURL: pending.expectsLiveMovie ? pending.liveMovieURL : nil, degradedNote: pending.degradedNote)
     }
 }
 
@@ -835,44 +1108,54 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                      didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
         let id = photo.resolvedSettings.uniqueID
-        if let error {
-            let wasFallback = pendingCaptures[id]?.isFallbackRetry ?? true
-            pendingCaptures[id] = nil
-            if !wasFallback {
-                // 原设置失败（如超广角+闪光+深度管线超载）：自动用安全设置重拍一次，不让用户白按
-                DispatchQueue.main.async {
-                    self.statusMessage = "原设置拍照失败：\(Self.captureErrorText(error))，已自动用安全设置重拍"
+        let flashEnabled = photo.resolvedSettings.isFlashEnabled
+        // pendingCaptures 只在 sessionQueue 上读写，回调先入队
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if let error {
+                let pending = self.pendingCaptures[id]
+                self.pendingCaptures[id] = nil
+                if let url = pending?.liveMovieURL {
+                    try? FileManager.default.removeItem(at: url)
                 }
-                sessionQueue.async { [weak self] in
-                    self?.performCapture(isFallbackRetry: true)
+                if let pending, !pending.isFallbackRetry, let snapshot = pending.snapshot {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "原设置拍照失败：\(Self.captureErrorText(error))，已自动用安全设置重拍"
+                    }
+                    self.performCapture(snapshot: snapshot, isFallbackRetry: true,
+                                        degradedNote: "原设置失败，已用安全设置重拍")
+                } else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "拍照失败：\(Self.captureErrorText(error))"
+                    }
                 }
-            } else {
-                DispatchQueue.main.async {
-                    self.statusMessage = "拍照失败：\(Self.captureErrorText(error))"
+                return
+            }
+            guard let data = photo.fileDataRepresentation() else {
+                if let url = self.pendingCaptures[id]?.liveMovieURL {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                self.pendingCaptures[id] = nil
+                DispatchQueue.main.async { self.statusMessage = "照片数据为空" }
+                return
+            }
+            var finalData = data
+            if let pending = self.pendingCaptures[id], !pending.isProRAW,
+               pending.aspect != .fourThree || pending.landscape {
+                finalData = Self.croppedHEICData(data, aspect: pending.aspect,
+                                                 landscape: pending.landscape) ?? data
+            }
+            if let pending = self.pendingCaptures[id], pending.flashRequested, !flashEnabled {
+                self.pendingCaptures[id]?.degradedNote = "闪光未实际触发"
+            }
+            self.pendingCaptures[id]?.photoData = finalData
+            DispatchQueue.main.async {
+                if let image = UIImage(data: finalData) {
+                    self.lastThumbnail = image
                 }
             }
-            return
+            self.finishCaptureIfReady(id: id)
         }
-        guard let data = photo.fileDataRepresentation() else {
-            DispatchQueue.main.async { self.statusMessage = "照片数据为空" }
-            pendingCaptures[id] = nil
-            return
-        }
-        var finalData = data
-        if let pending = pendingCaptures[id], !pending.isProRAW,
-           pending.aspect != .fourThree || pending.landscape {
-            // HEIC 按所选宽高比（含前置横置）居中裁切，与取景框所见一致；
-            // 动态宽高比已裁好的图比例吻合，croppedHEICData 直接放行不重编码
-            finalData = Self.croppedHEICData(data, aspect: pending.aspect,
-                                             landscape: pending.landscape) ?? data
-        }
-        pendingCaptures[id]?.photoData = finalData
-        DispatchQueue.main.async {
-            if let image = UIImage(data: finalData) {
-                self.lastThumbnail = image
-            }
-        }
-        finishCaptureIfReady(id: id)
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput,
@@ -881,11 +1164,18 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                      resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
         let id = resolvedSettings.uniqueID
-        if error != nil {
-            // 实况视频失败就只存照片，不丢整张
-            pendingCaptures[id]?.expectsLiveMovie = false
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.pendingCaptures[id] != nil else {
+                try? FileManager.default.removeItem(at: outputFileURL)
+                return
+            }
+            if error != nil {
+                self.pendingCaptures[id]?.expectsLiveMovie = false
+                try? FileManager.default.removeItem(at: outputFileURL)
+            }
+            self.pendingCaptures[id]?.liveMovieDone = true
+            self.finishCaptureIfReady(id: id)
         }
-        pendingCaptures[id]?.liveMovieDone = true
-        finishCaptureIfReady(id: id)
     }
 }
