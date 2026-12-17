@@ -340,13 +340,10 @@ struct ContentView: View {
                     camera.livePhotoOn.toggle()
                 }
             }
-            topIcon(camera.flashMode == .off ? "bolt.slash" : "bolt.fill",
-                    color: camera.flashMode == .off ? .white : .yellow) {
-                switch camera.flashMode {
-                case .off: camera.flashMode = .on
-                case .on: camera.flashMode = .auto
-                default: camera.flashMode = .off
-                }
+            // 闪光灯只有强制开和关闭两档，不要自动
+            topIcon(camera.flashMode == .on ? "bolt.fill" : "bolt.slash",
+                    color: camera.flashMode == .on ? .yellow : .white) {
+                camera.flashMode = camera.flashMode == .on ? .off : .on
             }
             // 宽高比循环：4:3 -> 1:1 -> 16:9（原生同款）
             if !camera.format.isProRAW {
