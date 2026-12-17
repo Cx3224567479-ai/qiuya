@@ -513,32 +513,36 @@ struct ContentView: View {
                     }
                 }
                 Spacer()
-                VStack(spacing: 1) {
-                    Text("曝光").font(.caption2).foregroundColor(.gray)
-                    Text(camera.manualExposure ? "M" : "自动")
-                        .font(.footnote.bold())
-                        .foregroundColor(camera.manualExposure ? .yellow : .white)
+                Button {
+                    camera.setManualExposure(!camera.manualExposure)
+                } label: {
+                    VStack(spacing: 1) {
+                        Text("曝光").font(.caption2).foregroundColor(.gray)
+                        Text(camera.manualExposure ? "M" : "自动")
+                            .font(.footnote.bold())
+                            .foregroundColor(camera.manualExposure ? .yellow : .white)
+                    }
+                    .frame(minWidth: 56, minHeight: 44)
+                    .background(Color.white.opacity(camera.manualExposure ? 0.16 : 0.07))
+                    .cornerRadius(10)
+                    .contentShape(Rectangle())
                 }
-                .frame(minWidth: 52, minHeight: 44)
-                .background(Color.white.opacity(0.07)).cornerRadius(10)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    camera.manualExposure.toggle()
-                    camera.applyManualSettings()
+                .buttonStyle(.plain)
+                Button {
+                    camera.setManualWhiteBalance(!camera.manualWhiteBalance)
+                } label: {
+                    VStack(spacing: 1) {
+                        Text("白平衡").font(.caption2).foregroundColor(.gray)
+                        Text(camera.manualWhiteBalance ? "M" : "自动")
+                            .font(.footnote.bold())
+                            .foregroundColor(camera.manualWhiteBalance ? .yellow : .white)
+                    }
+                    .frame(minWidth: 56, minHeight: 44)
+                    .background(Color.white.opacity(camera.manualWhiteBalance ? 0.16 : 0.07))
+                    .cornerRadius(10)
+                    .contentShape(Rectangle())
                 }
-                VStack(spacing: 1) {
-                    Text("白平衡").font(.caption2).foregroundColor(.gray)
-                    Text(camera.manualWhiteBalance ? "M" : "自动")
-                        .font(.footnote.bold())
-                        .foregroundColor(camera.manualWhiteBalance ? .yellow : .white)
-                }
-                .frame(minWidth: 52, minHeight: 44)
-                .background(Color.white.opacity(0.07)).cornerRadius(10)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    camera.manualWhiteBalance.toggle()
-                    camera.applyManualSettings()
-                }
+                .buttonStyle(.plain)
             }
             paramSlider.frame(height: 44)
         }
@@ -561,7 +565,7 @@ struct ContentView: View {
             HStack {
                 Text("快门").font(.footnote).foregroundColor(.gray)
                 Slider(value: Binding(
-                    get: { log2(camera.shutterSeconds) },
+                    get: { log2(camera.manualExposure ? camera.shutterSeconds : camera.actualShutterSeconds) },
                     set: {
                         camera.shutterSeconds = pow(2, $0)
                         if !camera.manualExposure { camera.manualExposure = true }
@@ -575,7 +579,7 @@ struct ContentView: View {
             HStack {
                 Text("ISO").font(.footnote).foregroundColor(.gray)
                 Slider(value: Binding(
-                    get: { log2(Double(camera.iso)) },
+                    get: { log2(Double(camera.manualExposure ? camera.iso : camera.actualISO)) },
                     set: {
                         camera.iso = Float(pow(2, $0))
                         if !camera.manualExposure { camera.manualExposure = true }
@@ -589,14 +593,14 @@ struct ContentView: View {
             HStack {
                 Text("色温").font(.footnote).foregroundColor(.gray)
                 Slider(value: Binding(
-                    get: { Double(camera.colorTemperature) },
+                    get: { Double(camera.manualWhiteBalance ? camera.colorTemperature : camera.actualColorTemperature) },
                     set: {
                         camera.colorTemperature = Float($0)
                         if !camera.manualWhiteBalance { camera.manualWhiteBalance = true }
                         camera.applyManualSettings()
                     }
                 ), in: 2500...8000)
-                Text("\(Int(camera.colorTemperature))K").font(.footnote.bold())
+                Text("\(Int(camera.manualWhiteBalance ? camera.colorTemperature : camera.actualColorTemperature))K").font(.footnote.bold())
                     .foregroundColor(.white).frame(width: 56, alignment: .trailing)
             }
         }

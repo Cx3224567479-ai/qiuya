@@ -112,6 +112,11 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var iso: Float = 100
     @Published var manualWhiteBalance = false
     @Published var colorTemperature: Float = 5500        // 色温 K
+    // 自动模式下设备的实际值，滑杆跟随显示（切回自动后不再停在手动旧值）
+    @Published var actualShutterSeconds: Double = 1.0 / 125.0
+    @Published var actualISO: Float = 100
+    @Published var actualColorTemperature: Float = 5500
+    private var actualValueTimer: Timer?
 
     let flashTrigger: FlashTriggering = PlaceholderFlashTrigger()
 
@@ -174,7 +179,10 @@ final class CameraManager: NSObject, ObservableObject {
             self.session.commitConfiguration()
             self.applyConnectionSettings()
             self.session.startRunning()
-            DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+            DispatchQueue.main.async {
+                self.isRunning = self.session.isRunning
+                self.startActualValuePolling()
+            }
         }
     }
 
@@ -378,36 +386,80 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - 手动参数
     func applyManualSettings() {
         guard let device = currentDevice else { return }
+        // 同步快照当前意图再异步执行：滑杆拖动会连发 apply，
+        // 若在队列里才读 @Published，快速切自动时旧任务可能读到新值/新任务读到旧值，状态打架
+        let manualExp = manualExposure
+        let shutter = shutterSeconds
+        let isoValue = iso
+        let manualWB = manualWhiteBalance
+        let temperature = colorTemperature
         sessionQueue.async { [weak self] in
             guard let self else { return }
             do {
                 try device.lockForConfiguration()
-                // 曝光：手动快门 + ISO，或自动
-                if self.manualExposure {
-                    let duration = CMTime(seconds: self.shutterSeconds, preferredTimescale: 1_000_000)
-                    let clampedISO = min(max(self.iso, device.activeFormat.minISO),
-                                         device.activeFormat.maxISO)
-                    device.setExposureModeCustom(duration: duration, iso: clampedISO,
-                                                 completionHandler: nil)
+                // 曝光：手动快门 + ISO，或连续自动
+                if manualExp {
+                    if device.isExposureModeSupported(.custom) {
+                        let duration = CMTime(seconds: shutter, preferredTimescale: 1_000_000)
+                        let clampedISO = min(max(isoValue, device.activeFormat.minISO),
+                                             device.activeFormat.maxISO)
+                        device.setExposureModeCustom(duration: duration, iso: clampedISO,
+                                                     completionHandler: nil)
+                    }
                 } else if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 }
-                // 白平衡：手动色温，或自动
-                if self.manualWhiteBalance {
-                    let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
-                        temperature: self.colorTemperature, tint: 0)
-                    var gains = device.deviceWhiteBalanceGains(for: tempAndTint)
-                    let maxGain = device.maxWhiteBalanceGain
-                    gains.redGain = min(max(gains.redGain, 1), maxGain)
-                    gains.greenGain = min(max(gains.greenGain, 1), maxGain)
-                    gains.blueGain = min(max(gains.blueGain, 1), maxGain)
-                    device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+                // 白平衡：手动色温锁定，或连续自动
+                if manualWB {
+                    if device.isWhiteBalanceModeSupported(.locked) {
+                        let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
+                            temperature: temperature, tint: 0)
+                        var gains = device.deviceWhiteBalanceGains(for: tempAndTint)
+                        let maxGain = device.maxWhiteBalanceGain
+                        gains.redGain = min(max(gains.redGain, 1), maxGain)
+                        gains.greenGain = min(max(gains.greenGain, 1), maxGain)
+                        gains.blueGain = min(max(gains.blueGain, 1), maxGain)
+                        device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+                    }
                 } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                     device.whiteBalanceMode = .continuousAutoWhiteBalance
                 }
                 device.unlockForConfiguration()
             } catch {
-                print("[Camera] 手动参数设置失败: \(error)")
+                DispatchQueue.main.async {
+                    self.statusMessage = "参数设置失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// 显式切曝光自动/手动（界面按钮用，立即生效）
+    func setManualExposure(_ manual: Bool) {
+        manualExposure = manual
+        applyManualSettings()
+    }
+
+    /// 显式切白平衡自动/手动（界面按钮用，立即生效）
+    func setManualWhiteBalance(_ manual: Bool) {
+        manualWhiteBalance = manual
+        applyManualSettings()
+    }
+
+    /// 自动模式下轮询设备实际快门/ISO/色温，滑杆跟随
+    private func startActualValuePolling() {
+        actualValueTimer?.invalidate()
+        actualValueTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, let device = self.currentDevice else { return }
+            if !self.manualExposure {
+                self.actualShutterSeconds = CMTimeGetSeconds(device.exposureDuration)
+                self.actualISO = device.iso
+            }
+            if !self.manualWhiteBalance {
+                let tempAndTint = device.temperatureAndTintValues(
+                    for: device.deviceWhiteBalanceGains)
+                if tempAndTint.temperature > 0 {
+                    self.actualColorTemperature = tempAndTint.temperature
+                }
             }
         }
     }
