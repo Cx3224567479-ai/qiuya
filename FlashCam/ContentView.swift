@@ -1,13 +1,16 @@
 import AVFoundation
+import CoreMotion
 import SwiftUI
 
-/// 取景预览层
+/// 取景预览层。把 layer 交给 CameraManager 做坐标换算（点按对焦所见即所得）。
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
+    let onLayerReady: (AVCaptureVideoPreviewLayer) -> Void
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
         view.videoPreviewLayer.session = session
         view.videoPreviewLayer.videoGravity = .resizeAspectFill
+        onLayerReady(view.videoPreviewLayer)
         return view
     }
     func updateUIView(_ uiView: PreviewView, context: Context) {}
@@ -20,51 +23,134 @@ struct CameraPreview: UIViewRepresentable {
     }
 }
 
+/// 水平仪（原生相机同款：接近水平时变黄）
+final class LevelMonitor: ObservableObject {
+    @Published var rollDegrees: Double = 0
+    private let motion = CMMotionManager()
+    func start() {
+        guard motion.isDeviceMotionAvailable else { return }
+        motion.deviceMotionUpdateInterval = 1.0 / 30.0
+        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+            guard let data else { return }
+            // 竖屏握持时用重力 x/y 算横滚角
+            let g = data.gravity
+            self?.rollDegrees = atan2(g.x, -g.y) * 180 / .pi
+        }
+    }
+    func stop() { motion.stopDeviceMotionUpdates() }
+}
+
+private enum ParamKind: String, CaseIterable {
+    case shutter = "快门"
+    case iso = "ISO"
+    case whiteBalance = "色温"
+}
+
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
+    @StateObject private var level = LevelMonitor()
     @State private var focusPoint: CGPoint? = nil
+    @State private var focusLocked = false
+    @State private var showGrid = false
+    @State private var showLevel = false
+    @State private var selectedParam: ParamKind = .shutter
     @State private var zoomFactor: CGFloat = 1.0
     @State private var lastZoomFactor: CGFloat = 1.0
+    @State private var countdown: Int? = nil
+    @State private var shutterPressed = false
+    @State private var burstTask: Task<Void, Never>? = nil
+    @State private var pressStart: Date? = nil
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                topBar
+                    .frame(height: 54)
+                viewfinder(maxWidth: geo.size.width,
+                           maxHeight: geo.size.height - 54 - 44 - 92 - 36 - 96)
+                lensBar.frame(height: 44)
+                parameterBar.frame(height: 92)
+                modeStrip.frame(height: 36)
+                shutterBar.frame(height: 96)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .background(Color.black)
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
+        .statusBarHidden(true)
+        .onAppear {
+            camera.requestAuthorizationAndStart()
+            level.start()
+        }
+        .onDisappear { level.stop() }
+        .onChange(of: camera.format) { _, newFormat in
+            if !newFormat.livePhotoAllowed { camera.livePhotoOn = false }
+            if newFormat.isProRAW && camera.aspect != .fourThree {
+                camera.aspect = .fourThree
+                camera.statusMessage = "ProRAW 锁定 4:3（裁切会破坏 RAW 数据）"
+            }
+        }
+        .onChange(of: camera.aspect) { _, newAspect in
+            if newAspect != .fourThree && camera.livePhotoOn {
+                camera.livePhotoOn = false
+                camera.statusMessage = "实况只在 4:3 下可用，已关闭"
+            }
+        }
+    }
 
+    // MARK: - 取景框：按宽高比定框，上下左右黑边放控件，所见即所得
+    private func viewfinder(maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
+        let ratio = camera.aspect.portraitRatio // 宽/高
+        let width = min(maxWidth, maxHeight * ratio)
+        let height = width / ratio
+        return ZStack {
+            Color.black
             if camera.isAuthorized {
-                CameraPreview(session: camera.session)
-                    .ignoresSafeArea()
-                    .onTapGesture { location in
-                        // 点按对焦：屏幕坐标换算成 0~1
-                        let size = UIScreen.main.bounds.size
-                        let point = CGPoint(x: location.x / size.width,
-                                            y: location.y / size.height)
-                        focusPoint = location
-                        camera.focus(at: point)
-                    }
-                    .gesture(
-                        MagnificationGesture()
-                            .onChanged { value in
-                                zoomFactor = min(max(lastZoomFactor * value, 1), 10)
-                                camera.setZoom(factor: zoomFactor)
-                            }
-                            .onEnded { _ in lastZoomFactor = zoomFactor }
-                    )
-                if let focusPoint {
-                    RoundedRectangle(cornerRadius: 2)
-                        .stroke(Color.yellow, lineWidth: 1.5)
-                        .frame(width: 70, height: 70)
-                        .position(focusPoint)
-                        .allowsHitTesting(false)
+                CameraPreview(session: camera.session) { layer in
+                    camera.previewLayer = layer
                 }
+                .frame(width: width, height: height)
+                .clipped()
+                .overlay { gridOverlay(width: width, height: height) }
+                .overlay { levelOverlay(width: width) }
+                .overlay { focusOverlay }
+                .overlay {
+                    if let countdown {
+                        Text("\(countdown)")
+                            .font(.system(size: 96, weight: .thin))
+                            .foregroundColor(.white)
+                            .shadow(radius: 8)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { location in
+                    focusPoint = location
+                    focusLocked = false
+                    camera.focus(atLayerPoint: location, in: CGSize(width: width, height: height))
+                }
+                .onLongPressGesture(minimumDuration: 0.6) { location in
+                    focusPoint = location
+                    focusLocked = true
+                    camera.lockFocusExposure(atLayerPoint: location,
+                                             in: CGSize(width: width, height: height))
+                }
+                .gesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            zoomFactor = min(max(lastZoomFactor * value, 1), 10)
+                            camera.setZoom(factor: zoomFactor)
+                        }
+                        .onEnded { _ in lastZoomFactor = zoomFactor }
+                )
             } else {
                 VStack(spacing: 12) {
                     Text("需要相机权限").foregroundColor(.white)
                     Text(camera.statusMessage).foregroundColor(.gray).font(.footnote)
                 }
+                .frame(width: width, height: height)
             }
-
+            // 状态提示贴在取景框底部，不挤控件
             VStack {
-                topBar
                 Spacer()
                 if !camera.statusMessage.isEmpty {
                     Text(camera.statusMessage)
@@ -72,115 +158,341 @@ struct ContentView: View {
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(Color.black.opacity(0.55))
                         .cornerRadius(12)
+                        .padding(.bottom, 8)
                 }
-                if !camera.lastSavedInfo.isEmpty {
-                    Text(camera.lastSavedInfo)
-                        .font(.caption2).foregroundColor(.gray)
-                }
-                parameterBar
-                lensBar
-                shutterBar
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 24)
+            .frame(width: width, height: height)
+            .allowsHitTesting(false)
         }
-        .onAppear { camera.requestAuthorizationAndStart() }
-        .onChange(of: camera.format) { _, newFormat in
-            // ProRAW / 48MP 档自动关实况（系统限制，界面明示）
-            if !newFormat.livePhotoAllowed { camera.livePhotoOn = false }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func gridOverlay(width: CGFloat, height: CGFloat) -> some View {
+        if showGrid {
+            Path { path in
+                for i in 1...2 {
+                    let x = width * CGFloat(i) / 3
+                    path.move(to: CGPoint(x: x, y: 0)); path.addLine(to: CGPoint(x: x, y: height))
+                    let y = height * CGFloat(i) / 3
+                    path.move(to: CGPoint(x: 0, y: y)); path.addLine(to: CGPoint(x: width, y: y))
+                }
+            }
+            .stroke(Color.white.opacity(0.35), lineWidth: 0.5)
+            .allowsHitTesting(false)
         }
     }
 
-    // MARK: - 顶部栏：格式 / 实况 / 闪光灯 / 引闪状态
+    @ViewBuilder
+    private func levelOverlay(width: CGFloat) -> some View {
+        if showLevel {
+            let isLevel = abs(level.rollDegrees) < 1.0
+            HStack(spacing: 6) {
+                Rectangle().fill(isLevel ? Color.yellow : Color.white)
+                    .frame(width: 36, height: 1.5)
+                Rectangle().fill(isLevel ? Color.yellow : Color.white)
+                    .frame(width: 36, height: 1.5)
+            }
+            .rotationEffect(.degrees(-level.rollDegrees))
+            .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var focusOverlay: some View {
+        if let focusPoint {
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 2)
+                    .stroke(Color.yellow, lineWidth: 1.5)
+                    .frame(width: 72, height: 72)
+                    .overlay(alignment: .top) {
+                        if focusLocked {
+                            Text("自动曝光/自动对焦锁定")
+                                .font(.caption2.bold()).foregroundColor(.yellow)
+                                .offset(y: -20).fixedSize()
+                        }
+                    }
+                // 曝光小太阳（原生同款：对焦框旁竖滑杆）
+                if !camera.manualExposure {
+                    VStack(spacing: 2) {
+                        Image(systemName: "sun.max.fill")
+                            .font(.caption).foregroundColor(.yellow)
+                        Slider(value: Binding(
+                            get: { Double(camera.exposureBias) },
+                            set: { camera.setExposureBias(Float($0)) }
+                        ), in: -2...2)
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: 90, height: 28)
+                    }
+                    .frame(width: 36)
+                }
+            }
+            .position(x: focusPoint.x + 20, y: focusPoint.y)
+        }
+    }
+
+    // MARK: - 顶部控制栏（原生：格式胶囊 + 一排小图标，全部 44pt 点击区）
     private var topBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 2) {
             Menu {
                 ForEach(CaptureFormat.allCases) { f in
-                    Button(f.rawValue) { camera.format = f }
+                    Button {
+                        camera.format = f
+                    } label: {
+                        if camera.format == f {
+                            Label(f.rawValue, systemImage: "checkmark")
+                        } else {
+                            Text(f.rawValue)
+                        }
+                    }
                 }
             } label: {
-                Text(camera.format.rawValue)
+                Text(camera.format.pillText)
                     .font(.footnote.bold()).foregroundColor(.white)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Color.black.opacity(0.5)).cornerRadius(14)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .background(Color.white.opacity(0.18)).cornerRadius(16)
             }
 
-            Button {
-                if camera.format.livePhotoAllowed {
+            topIcon(camera.livePhotoOn ? "livephoto" : "livephoto.slash",
+                    color: camera.livePhotoAllowedNow
+                        ? (camera.livePhotoOn ? .yellow : .white) : .gray) {
+                if camera.livePhotoAllowedNow {
                     camera.livePhotoOn.toggle()
                 } else {
-                    camera.statusMessage = "实况只在 HEIC 12MP 档可用（系统限制）"
+                    camera.statusMessage = "实况只在 HEIC 12MP + 4:3 下可用（系统限制）"
                 }
-            } label: {
-                Image(systemName: camera.livePhotoOn ? "livephoto" : "livephoto.slash")
-                    .foregroundColor(camera.format.livePhotoAllowed
-                                     ? (camera.livePhotoOn ? .yellow : .white)
-                                     : .gray)
             }
-
-            Button {
+            topIcon(camera.flashMode == .off ? "bolt.slash" : "bolt.fill",
+                    color: camera.flashMode == .off ? .white : .yellow) {
                 switch camera.flashMode {
                 case .off: camera.flashMode = .on
                 case .on: camera.flashMode = .auto
                 default: camera.flashMode = .off
                 }
-            } label: {
-                Image(systemName: camera.flashMode == .off ? "bolt.slash" : "bolt.fill")
-                    .foregroundColor(camera.flashMode == .off ? .white : .yellow)
             }
+            // 宽高比循环：4:3 -> 1:1 -> 16:9（原生同款）
+            Button {
+                if camera.format.isProRAW {
+                    camera.statusMessage = "ProRAW 锁定 4:3（裁切会破坏 RAW 数据）"
+                } else {
+                    camera.aspect = camera.aspect.next
+                }
+            } label: {
+                Text(camera.aspect.rawValue)
+                    .font(.footnote.bold())
+                    .foregroundColor(camera.format.isProRAW ? .gray : .white)
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            // 计时器循环：关 -> 3s -> 10s（原生同款）
+            Button {
+                camera.timerSeconds = camera.timerSeconds == 0 ? 3
+                    : (camera.timerSeconds == 3 ? 10 : 0)
+            } label: {
+                ZStack {
+                    Image(systemName: "timer")
+                        .foregroundColor(camera.timerSeconds == 0 ? .white : .yellow)
+                    if camera.timerSeconds > 0 {
+                        Text("\(camera.timerSeconds)s")
+                            .font(.caption2.bold()).foregroundColor(.yellow)
+                            .offset(y: 14)
+                    }
+                }
+                .frame(minWidth: 44, minHeight: 44)
+            }
+            topIcon("grid", color: showGrid ? .yellow : .white) { showGrid.toggle() }
+            topIcon("level", color: showLevel ? .yellow : .white) { showLevel.toggle() }
 
-            Spacer()
-            // 引闪占位状态（第一版未连接 ESP32）
-            Text(camera.flashTrigger.statusText)
-                .font(.caption2).foregroundColor(.gray)
+            Spacer(minLength: 0)
+            // 引闪占位状态
+            HStack(spacing: 4) {
+                Circle().fill(Color.gray).frame(width: 7, height: 7)
+                Text(camera.flashTrigger.statusText)
+                    .font(.caption2).foregroundColor(.gray)
+            }
+            .padding(.trailing, 4)
         }
-        .padding(.top, 8)
+        .padding(.horizontal, 8)
     }
 
-    // MARK: - 参数栏：手动快门 / ISO / 色温
-    private var parameterBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 16) {
-                Toggle("手动曝光", isOn: $camera.manualExposure)
-                    .toggleStyle(.button).font(.footnote)
-                    .onChange(of: camera.manualExposure) { _, _ in camera.applyManualSettings() }
-                Toggle("手动白平衡", isOn: $camera.manualWhiteBalance)
-                    .toggleStyle(.button).font(.footnote)
-                    .onChange(of: camera.manualWhiteBalance) { _, _ in camera.applyManualSettings() }
-                Spacer()
+    private func topIcon(_ name: String, color: Color,
+                         action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name)
+                .font(.body)
+                .foregroundColor(color)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+    }
+
+    // MARK: - 焦段钮（原生：取景框下方圆钮，选中变黄放大）
+    private var lensBar: some View {
+        HStack(spacing: 14) {
+            if camera.isFrontCamera {
+                Text("前置")
+                    .font(.footnote.bold()).foregroundColor(.yellow)
+                    .frame(width: 44, height: 44)
+                    .background(Color.white.opacity(0.18)).clipShape(Circle())
+            } else {
+                lensButton("0.5", active: camera.lens == .ultraWide) {
+                    zoomFactor = 1; lastZoomFactor = 1
+                    camera.switchLens(to: .ultraWide)
+                }
+                lensButton("1", active: camera.lens == .wide && zoomFactor < 1.9) {
+                    zoomFactor = 1; lastZoomFactor = 1
+                    camera.switchLens(to: .wide)
+                    camera.setZoom(factor: 1)
+                }
+                lensButton("2", active: camera.lens == .wide && zoomFactor >= 1.9) {
+                    if camera.lens != .wide { camera.switchLens(to: .wide) }
+                    zoomFactor = 2; lastZoomFactor = 2
+                    camera.setZoom(factor: 2)
+                }
+                lensButton("4", active: camera.lens == .telephoto) {
+                    zoomFactor = 1; lastZoomFactor = 1
+                    camera.switchLens(to: .telephoto)
+                }
+                // 微距钮（原生自动微距的等效手动入口：切超广角近拍）
+                Button {
+                    zoomFactor = 1; lastZoomFactor = 1
+                    camera.switchLens(to: .ultraWide)
+                    camera.statusMessage = "微距：已切超广角，贴近主体拍"
+                } label: {
+                    Image(systemName: "camera.macro")
+                        .foregroundColor(camera.lens == .ultraWide ? .yellow : .white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
             }
-            if camera.manualExposure {
-                HStack {
-                    Text("快门 \(shutterText)").font(.footnote).foregroundColor(.white)
-                        .frame(width: 110, alignment: .leading)
-                    Slider(value: Binding(
-                        get: { log2(camera.shutterSeconds) },
-                        set: { camera.shutterSeconds = pow(2, $0); camera.applyManualSettings() }
-                    ), in: log2(1.0 / 8000.0)...log2(1.0))
-                }
-                HStack {
-                    Text("ISO \(Int(camera.iso))").font(.footnote).foregroundColor(.white)
-                        .frame(width: 110, alignment: .leading)
-                    Slider(value: Binding(
-                        get: { Double(camera.iso) },
-                        set: { camera.iso = Float($0); camera.applyManualSettings() }
-                    ), in: 25...3200)
-                }
-            }
-            if camera.manualWhiteBalance {
-                HStack {
-                    Text("色温 \(Int(camera.colorTemperature))K").font(.footnote)
-                        .foregroundColor(.white).frame(width: 110, alignment: .leading)
-                    Slider(value: Binding(
-                        get: { Double(camera.colorTemperature) },
-                        set: { camera.colorTemperature = Float($0); camera.applyManualSettings() }
-                    ), in: 2500...8000)
-                }
+            if zoomFactor > 1.05 {
+                Text(String(format: "%.1fx", zoomFactor))
+                    .font(.footnote.bold()).foregroundColor(.yellow)
             }
         }
-        .padding(10)
-        .background(Color.black.opacity(0.45))
-        .cornerRadius(14)
+    }
+
+    private func lensButton(_ text: String, active: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text)
+                .font(active ? .footnote.bold() : .caption.bold())
+                .foregroundColor(active ? .yellow : .white)
+                .frame(width: 44, height: 44)
+                .background(Color.white.opacity(active ? 0.22 : 0.12))
+                .clipShape(Circle())
+                .contentShape(Circle())
+        }
+    }
+
+    // MARK: - 手动参数条（我们的特色：点选参数，横滑调节）
+    private var parameterBar: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 10) {
+                ForEach(ParamKind.allCases, id: \.self) { kind in
+                    Button {
+                        selectedParam = kind
+                    } label: {
+                        VStack(spacing: 1) {
+                            Text(kind.rawValue).font(.caption2).foregroundColor(.gray)
+                            Text(paramValueText(kind))
+                                .font(.footnote.bold())
+                                .foregroundColor(selectedParam == kind ? .yellow : .white)
+                        }
+                        .frame(minWidth: 64, minHeight: 40)
+                        .background(Color.white.opacity(selectedParam == kind ? 0.16 : 0.07))
+                        .cornerRadius(10)
+                        .contentShape(Rectangle())
+                    }
+                }
+                Spacer()
+                VStack(spacing: 1) {
+                    Text("曝光").font(.caption2).foregroundColor(.gray)
+                    Text(camera.manualExposure ? "M" : "自动")
+                        .font(.footnote.bold())
+                        .foregroundColor(camera.manualExposure ? .yellow : .white)
+                }
+                .frame(minWidth: 52, minHeight: 40)
+                .background(Color.white.opacity(0.07)).cornerRadius(10)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    camera.manualExposure.toggle()
+                    camera.applyManualSettings()
+                }
+                VStack(spacing: 1) {
+                    Text("白平衡").font(.caption2).foregroundColor(.gray)
+                    Text(camera.manualWhiteBalance ? "M" : "自动")
+                        .font(.footnote.bold())
+                        .foregroundColor(camera.manualWhiteBalance ? .yellow : .white)
+                }
+                .frame(minWidth: 52, minHeight: 40)
+                .background(Color.white.opacity(0.07)).cornerRadius(10)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    camera.manualWhiteBalance.toggle()
+                    camera.applyManualSettings()
+                }
+            }
+            paramSlider.frame(height: 40)
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private func paramValueText(_ kind: ParamKind) -> String {
+        switch kind {
+        case .shutter: return camera.manualExposure ? shutterText : "自动"
+        case .iso: return camera.manualExposure ? "\(Int(camera.iso))" : "自动"
+        case .whiteBalance:
+            return camera.manualWhiteBalance ? "\(Int(camera.colorTemperature))K" : "自动"
+        }
+    }
+
+    @ViewBuilder
+    private var paramSlider: some View {
+        switch selectedParam {
+        case .shutter:
+            HStack {
+                Text("快门").font(.footnote).foregroundColor(.gray)
+                Slider(value: Binding(
+                    get: { log2(camera.shutterSeconds) },
+                    set: {
+                        camera.shutterSeconds = pow(2, $0)
+                        if !camera.manualExposure { camera.manualExposure = true }
+                        camera.applyManualSettings()
+                    }
+                ), in: log2(1.0 / 8000.0)...log2(1.0))
+                Text(shutterText).font(.footnote.bold()).foregroundColor(.white)
+                    .frame(width: 56, alignment: .trailing)
+            }
+        case .iso:
+            HStack {
+                Text("ISO").font(.footnote).foregroundColor(.gray)
+                Slider(value: Binding(
+                    get: { log2(Double(camera.iso)) },
+                    set: {
+                        camera.iso = Float(pow(2, $0))
+                        if !camera.manualExposure { camera.manualExposure = true }
+                        camera.applyManualSettings()
+                    }
+                ), in: log2(25.0)...log2(3200.0))
+                Text("\(Int(camera.iso))").font(.footnote.bold()).foregroundColor(.white)
+                    .frame(width: 56, alignment: .trailing)
+            }
+        case .whiteBalance:
+            HStack {
+                Text("色温").font(.footnote).foregroundColor(.gray)
+                Slider(value: Binding(
+                    get: { Double(camera.colorTemperature) },
+                    set: {
+                        camera.colorTemperature = Float($0)
+                        if !camera.manualWhiteBalance { camera.manualWhiteBalance = true }
+                        camera.applyManualSettings()
+                    }
+                ), in: 2500...8000)
+                Text("\(Int(camera.colorTemperature))K").font(.footnote.bold())
+                    .foregroundColor(.white).frame(width: 56, alignment: .trailing)
+            }
+        }
     }
 
     private var shutterText: String {
@@ -190,40 +502,128 @@ struct ContentView: View {
         return "1/\(Int((1.0 / camera.shutterSeconds).rounded()))"
     }
 
-    // MARK: - 镜头切换
-    private var lensBar: some View {
-        HStack(spacing: 10) {
-            ForEach(LensKind.allCases) { lens in
-                Button(lens.rawValue) {
-                    zoomFactor = 1; lastZoomFactor = 1
-                    camera.switchLens(to: lens)
-                }
-                .font(.footnote.bold())
-                .foregroundColor(camera.lens == lens ? .yellow : .white)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(Color.black.opacity(0.5)).cornerRadius(16)
-            }
-            if zoomFactor > 1.05 {
-                Text(String(format: "%.1fx", zoomFactor))
-                    .font(.footnote).foregroundColor(.white)
+    // MARK: - 模式横滑条（原生同款位置；第一版只有照片，其余明示未做）
+    private var modeStrip: some View {
+        HStack(spacing: 26) {
+            ForEach(["慢动作", "视频", "照片", "人像", "全景"], id: \.self) { mode in
+                Text(mode)
+                    .font(.footnote.bold())
+                    .foregroundColor(mode == "照片" ? .yellow : .gray)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if mode != "照片" {
+                            camera.statusMessage = "\(mode)模式还没做，第一版只有照片"
+                        }
+                    }
             }
         }
     }
 
-    // MARK: - 快门钮
+    // MARK: - 底部：相册缩略图 / 大快门 / 翻转相机（原生同款）
     private var shutterBar: some View {
         HStack {
-            Spacer()
+            // 相册缩略图，点开系统相册
             Button {
-                camera.capturePhoto()
+                if let url = URL(string: "photos-redirect://") {
+                    UIApplication.shared.open(url)
+                }
             } label: {
-                ZStack {
-                    Circle().stroke(Color.white, lineWidth: 4).frame(width: 72, height: 72)
-                    Circle().fill(Color.white).frame(width: 60, height: 60)
+                Group {
+                    if let thumb = camera.lastThumbnail {
+                        Image(uiImage: thumb).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "photo.on.rectangle")
+                            .foregroundColor(.white)
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.white.opacity(0.6), lineWidth: 1))
+                .contentShape(Rectangle())
+            }
+            .frame(width: 72, height: 72)
+
+            Spacer()
+            // 快门：点按拍一张，长按连拍（原生同款手势）
+            ZStack {
+                Circle().stroke(Color.white, lineWidth: 5).frame(width: 76, height: 76)
+                Circle().fill(Color.white)
+                    .frame(width: shutterPressed ? 52 : 62,
+                           height: shutterPressed ? 52 : 62)
+            }
+            .frame(width: 88, height: 88)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        if pressStart == nil {
+                            pressStart = Date()
+                            shutterPressed = true
+                            burstTask = Task {
+                                try? await Task.sleep(nanoseconds: 450_000_000)
+                                guard !Task.isCancelled else { return }
+                                // 长按进入连拍，每 0.5 秒一张
+                                while !Task.isCancelled {
+                                    await MainActor.run { camera.capturePhoto() }
+                                    try? await Task.sleep(nanoseconds: 500_000_000)
+                                }
+                            }
+                        }
+                    }
+                    .onEnded { _ in
+                        let held = pressStart.map { Date().timeIntervalSince($0) } ?? 0
+                        burstTask?.cancel(); burstTask = nil
+                        pressStart = nil
+                        shutterPressed = false
+                        if held < 0.45 {
+                            shutterTapped()
+                        }
+                    }
+            )
+            Spacer()
+
+            // 翻转相机
+            Button {
+                camera.toggleFrontCamera()
+                zoomFactor = 1; lastZoomFactor = 1
+                focusPoint = nil; focusLocked = false
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath.camera")
+                    .font(.title3).foregroundColor(.white)
+                    .frame(width: 56, height: 56)
+                    .background(Color.white.opacity(0.16))
+                    .clipShape(Circle())
+                    .contentShape(Circle())
+            }
+            .frame(width: 72, height: 72)
+        }
+        .padding(.horizontal, 26)
+        .overlay(alignment: .bottom) {
+            if !camera.lastSavedInfo.isEmpty {
+                Text(camera.lastSavedInfo)
+                    .font(.caption2).foregroundColor(.gray)
+                    .offset(y: 2)
+            }
+        }
+    }
+
+    private func shutterTapped() {
+        guard countdown == nil else { return }
+        if camera.timerSeconds > 0 {
+            Task {
+                for remaining in stride(from: camera.timerSeconds, through: 1, by: -1) {
+                    await MainActor.run { countdown = remaining }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+                await MainActor.run {
+                    countdown = nil
+                    camera.capturePhoto()
                 }
             }
-            Spacer()
+        } else {
+            camera.capturePhoto()
         }
-        .padding(.top, 6)
     }
 }

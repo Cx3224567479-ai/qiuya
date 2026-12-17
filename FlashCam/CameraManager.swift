@@ -1,6 +1,8 @@
 import AVFoundation
+import ImageIO
 import Photos
 import UIKit
+import UniformTypeIdentifiers
 
 /// 拍摄格式档位
 /// 原生相机的限制与本 App 的放宽（详见工程根目录 LIMITS.md）：
@@ -25,6 +27,15 @@ enum CaptureFormat: String, CaseIterable, Identifiable {
     }
     /// 实况照片只在 12MP HEIC 档可用（系统限制）
     var livePhotoAllowed: Bool { self == .heic12 }
+    /// 顶部胶囊短文案（原生同款：RAW 48 / HEIC 12）
+    var pillText: String {
+        switch self {
+        case .heic12: return "HEIC 12"
+        case .heic48: return "HEIC 48"
+        case .proRAW12: return "RAW 12"
+        case .proRAW48: return "RAW 48"
+        }
+    }
 }
 
 enum LensKind: String, CaseIterable, Identifiable {
@@ -41,6 +52,29 @@ enum LensKind: String, CaseIterable, Identifiable {
     }
 }
 
+/// 宽高比（原生同款三档，竖屏取景框比例；HEIC 拍后居中裁切到所选比例）
+enum AspectRatio: String, CaseIterable, Identifiable {
+    case fourThree = "4:3"
+    case square = "1:1"
+    case sixteenNine = "16:9"
+    var id: String { rawValue }
+    /// 竖屏取景框 宽/高
+    var portraitRatio: CGFloat {
+        switch self {
+        case .fourThree: return 3.0 / 4.0
+        case .square: return 1.0
+        case .sixteenNine: return 9.0 / 16.0
+        }
+    }
+    var next: AspectRatio {
+        switch self {
+        case .fourThree: return .square
+        case .square: return .sixteenNine
+        case .sixteenNine: return .fourThree
+        }
+    }
+}
+
 final class CameraManager: NSObject, ObservableObject {
     // MARK: - 对外状态（界面绑定）
     @Published var isAuthorized = false
@@ -51,6 +85,17 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var flashMode: AVCaptureDevice.FlashMode = .off
     @Published var statusMessage: String = ""
     @Published var lastSavedInfo: String = ""
+    @Published var aspect: AspectRatio = .fourThree
+    @Published var timerSeconds: Int = 0
+    @Published var exposureBias: Float = 0
+    @Published var isFrontCamera = false
+    @Published var lastThumbnail: UIImage? = nil
+
+    /// 预览层（界面赋值，用于点按坐标换算）
+    weak var previewLayer: AVCaptureVideoPreviewLayer?
+
+    /// 实况当前是否可用：HEIC 12MP 且 4:3
+    var livePhotoAllowedNow: Bool { format.livePhotoAllowed && aspect == .fourThree }
 
     // 手动控制（原生相机没有，第三方 App 可以做）
     @Published var manualExposure = false
@@ -73,6 +118,8 @@ final class CameraManager: NSObject, ObservableObject {
         var liveMovieURL: URL?
         var expectsLiveMovie: Bool
         var liveMovieDone = false
+        var aspect: AspectRatio = .fourThree
+        var isProRAW = false
     }
 
     var currentDevice: AVCaptureDevice? { videoInput?.device }
@@ -122,8 +169,17 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func makeDevice(for lens: LensKind) -> AVCaptureDevice? {
-        AVCaptureDevice.default(lens.deviceType, for: .video, position: .back)
+        if isFrontCamera {
+            return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        }
+        return AVCaptureDevice.default(lens.deviceType, for: .video, position: .back)
             ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+
+    /// 翻转相机（原生同款）
+    func toggleFrontCamera() {
+        isFrontCamera.toggle()
+        switchLens(to: lens)
     }
 
     /// 配置照片输出：画质开满、ProRAW、实况、深度/人像遮罩（HEIC 档用）
@@ -188,6 +244,54 @@ final class CameraManager: NSObject, ObservableObject {
                 device.unlockForConfiguration()
             } catch {
                 print("[Camera] 对焦设置失败: \(error)")
+            }
+        }
+    }
+
+    /// 点按对焦：取景框内坐标经预览层换算成传感器坐标
+    func focus(atLayerPoint point: CGPoint, in size: CGSize) {
+        let devicePoint = previewLayer?.captureDevicePointConverted(fromLayerPoint: point)
+            ?? CGPoint(x: point.x / max(size.width, 1), y: point.y / max(size.height, 1))
+        focus(at: devicePoint)
+    }
+
+    /// 长按锁定对焦与曝光（原生同款 AE/AF 锁定）
+    func lockFocusExposure(atLayerPoint point: CGPoint, in size: CGSize) {
+        let devicePoint = previewLayer?.captureDevicePointConverted(fromLayerPoint: point)
+            ?? CGPoint(x: point.x / max(size.width, 1), y: point.y / max(size.height, 1))
+        guard let device = currentDevice else { return }
+        sessionQueue.async {
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                    device.focusMode = .locked
+                }
+                if device.isExposurePointOfInterestSupported, !self.manualExposure {
+                    device.exposurePointOfInterest = devicePoint
+                    device.exposureMode = .locked
+                }
+                device.unlockForConfiguration()
+                DispatchQueue.main.async { self.statusMessage = "已锁定对焦与曝光，点按取景框解锁" }
+            } catch {
+                print("[Camera] 锁定失败: \(error)")
+            }
+        }
+    }
+
+    /// 曝光补偿小太阳（自动曝光时有效，原生同款）
+    func setExposureBias(_ bias: Float) {
+        exposureBias = bias
+        guard let device = currentDevice, !manualExposure else { return }
+        sessionQueue.async {
+            do {
+                try device.lockForConfiguration()
+                let clamped = min(max(bias, device.minExposureTargetBias),
+                                  device.maxExposureTargetBias)
+                device.setExposureTargetBias(clamped, completionHandler: nil)
+                device.unlockForConfiguration()
+            } catch {
+                print("[Camera] 曝光补偿失败: \(error)")
             }
         }
     }
@@ -302,7 +406,7 @@ final class CameraManager: NSObject, ObservableObject {
         settings.photoQualityPrioritization = .quality
         settings.maxPhotoDimensions = chosenDimensions(for: format)
 
-        let wantsLive = livePhotoOn && format.livePhotoAllowed
+        let wantsLive = livePhotoOn && livePhotoAllowedNow
             && photoOutput.isLivePhotoCaptureEnabled
         if wantsLive {
             let url = FileManager.default.temporaryDirectory
@@ -312,7 +416,7 @@ final class CameraManager: NSObject, ObservableObject {
 
         pendingCaptures[settings.uniqueID] = PendingCapture(
             photoData: nil, liveMovieURL: settings.livePhotoMovieFileURL,
-            expectsLiveMovie: wantsLive)
+            expectsLiveMovie: wantsLive, aspect: aspect, isProRAW: format.isProRAW)
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
@@ -336,6 +440,40 @@ final class CameraManager: NSObject, ObservableObject {
             abs(Double($0.width) * Double($0.height) - target)
                 < abs(Double($1.width) * Double($1.height) - target)
         }) ?? photoOutput.maxPhotoDimensions
+    }
+
+    /// 把 HEIC 数据按竖屏宽高比居中裁切并重新编码（保留元数据，方向归一）
+    static func croppedHEICData(_ data: Data, aspect: AspectRatio) -> Data? {
+        guard let image = UIImage(data: data) else { return nil }
+        let size = image.size // 已含方向，竖屏宽<高
+        let targetRatio = aspect.portraitRatio
+        var cropSize = size
+        if size.width / size.height > targetRatio {
+            cropSize.width = size.height * targetRatio
+        } else {
+            cropSize.height = size.width / targetRatio
+        }
+        let origin = CGPoint(x: (size.width - cropSize.width) / 2,
+                             y: (size.height - cropSize.height) / 2)
+        let renderer = UIGraphicsImageRenderer(size: cropSize)
+        let cropped = renderer.image { _ in
+            image.draw(at: CGPoint(x: -origin.x, y: -origin.y))
+        }
+        guard let cgImage = cropped.cgImage else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            out, UTType.heic.identifier as CFString, 1, nil) else { return nil }
+        var properties: [CFString: Any] = [:]
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            properties = props
+            properties[kCGImagePropertyOrientation] = 1
+            properties[kCGImagePropertyPixelWidth] = Int(cropSize.width)
+            properties[kCGImagePropertyPixelHeight] = Int(cropSize.height)
+        }
+        CGImageDestinationAddImage(dest, cgImage, properties as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     // MARK: - 保存到相册
@@ -397,7 +535,18 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             pendingCaptures[id] = nil
             return
         }
-        pendingCaptures[id]?.photoData = data
+        var finalData = data
+        if let pending = pendingCaptures[id], !pending.isProRAW,
+           pending.aspect != .fourThree {
+            // HEIC 按所选宽高比居中裁切，与取景框所见一致
+            finalData = Self.croppedHEICData(data, aspect: pending.aspect) ?? data
+        }
+        pendingCaptures[id]?.photoData = finalData
+        DispatchQueue.main.async {
+            if let image = UIImage(data: finalData) {
+                self.lastThumbnail = image
+            }
+        }
         finishCaptureIfReady(id: id)
     }
 
