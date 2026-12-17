@@ -67,6 +67,7 @@ struct ContentView: View {
     @State private var burstTask: Task<Void, Never>? = nil
     @State private var pressStart: Date? = nil
     @State private var showFormatPicker = false
+    @State private var shutterBlink = false
 
     var body: some View {
         GeometryReader { geo in
@@ -128,6 +129,11 @@ struct ContentView: View {
                 .overlay { gridOverlay(width: width, height: height) }
                 .overlay { levelOverlay(width: width) }
                 .overlay { focusOverlay }
+                .overlay {
+                    // 快门帘幕感：按快门瞬间取景框黑闪一下（原生同款）
+                    Color.black.opacity(shutterBlink ? 1 : 0)
+                        .allowsHitTesting(false)
+                }
                 .overlay {
                     if let countdown {
                         Text("\(countdown)")
@@ -643,7 +649,7 @@ struct ContentView: View {
                                 guard !Task.isCancelled else { return }
                                 // 长按进入连拍，每 0.5 秒一张
                                 while !Task.isCancelled {
-                                    await MainActor.run { camera.capturePhoto() }
+                                    await MainActor.run { triggerShutterFeedback(); camera.capturePhoto() }
                                     try? await Task.sleep(nanoseconds: 500_000_000)
                                 }
                             }
@@ -696,11 +702,22 @@ struct ContentView: View {
                 }
                 await MainActor.run {
                     countdown = nil
+                    triggerShutterFeedback()
                     camera.capturePhoto()
                 }
             }
         } else {
+            triggerShutterFeedback()
             camera.capturePhoto()
+        }
+    }
+
+    /// 快门反馈：取景框黑闪约 120 毫秒 + 触感震动（原生同款）
+    private func triggerShutterFeedback() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        withAnimation(.easeOut(duration: 0.05)) { shutterBlink = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) {
+            withAnimation(.easeIn(duration: 0.12)) { shutterBlink = false }
         }
     }
 }
