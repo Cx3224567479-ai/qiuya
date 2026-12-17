@@ -1,0 +1,28 @@
+name: FlashCam
+options:
+  bundleIdPrefix: com.flashcam
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  FlashCam:
+    type: application
+    platform: iOS
+    sources:
+      - FlashCam
+    info:
+      path: FlashCam/Info.plist
+      properties:
+        CFBundleDisplayName: FlashCam
+        NSCameraUsageDescription: 拍照需要使用相机
+        NSPhotoLibraryAddUsageDescription: 把拍好的照片保存到相册
+        UILaunchStoryboardName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiresFullScreen: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.flashcam.app
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
