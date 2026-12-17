@@ -5,6 +5,7 @@ import SwiftUI
 /// 取景预览层。把 layer 交给 CameraManager 做坐标换算（点按对焦所见即所得）。
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
+    let isFrontCamera: Bool
     let onLayerReady: (AVCaptureVideoPreviewLayer) -> Void
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
@@ -13,7 +14,12 @@ struct CameraPreview: UIViewRepresentable {
         onLayerReady(view.videoPreviewLayer)
         return view
     }
-    func updateUIView(_ uiView: PreviewView, context: Context) {}
+    func updateUIView(_ uiView: PreviewView, context: Context) {
+        // 换镜头会重建连接，每次更新都重新套竖屏方向与前置镜像
+        if let connection = uiView.videoPreviewLayer.connection {
+            CameraManager.configure(connection, mirrored: isFrontCamera)
+        }
+    }
 
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
@@ -69,11 +75,10 @@ struct ContentView: View {
                     topBar
                         .frame(height: 54)
                     viewfinder(maxWidth: geo.size.width,
-                               maxHeight: geo.size.height - 54 - 44 - 92 - 36 - 96)
-                    lensBar.frame(height: 44)
-                    parameterBar.frame(height: 92)
-                    modeStrip.frame(height: 36)
-                    shutterBar.frame(height: 96)
+                               maxHeight: geo.size.height - 54 - 52 - 100 - 104)
+                    lensBar.frame(height: 52)
+                    parameterBar.frame(height: 100)
+                    shutterBar.frame(height: 104)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .background(Color.black)
@@ -98,6 +103,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: camera.aspect) { _, newAspect in
+            camera.aspectDidChange()
             if newAspect != .fourThree && camera.livePhotoOn {
                 camera.livePhotoOn = false
                 camera.statusMessage = "实况只在 4:3 下可用，已关闭"
@@ -113,7 +119,8 @@ struct ContentView: View {
         return ZStack {
             Color.black
             if camera.isAuthorized {
-                CameraPreview(session: camera.session) { layer in
+                CameraPreview(session: camera.session,
+                              isFrontCamera: camera.isFrontCamera) { layer in
                     camera.previewLayer = layer
                 }
                 .frame(width: width, height: height)
@@ -420,7 +427,7 @@ struct ContentView: View {
             if camera.isFrontCamera {
                 Text("前置")
                     .font(.footnote.bold()).foregroundColor(.yellow)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 48, height: 48)
                     .background(Color.white.opacity(0.18)).clipShape(Circle())
             } else {
                 lensButton("0.5", active: camera.lens == .ultraWide) {
@@ -449,7 +456,7 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: "camera.macro")
                         .foregroundColor(camera.lens == .ultraWide ? .yellow : .white)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 48, height: 48)
                         .contentShape(Rectangle())
                 }
             }
@@ -466,7 +473,7 @@ struct ContentView: View {
             Text(text)
                 .font(active ? .footnote.bold() : .caption.bold())
                 .foregroundColor(active ? .yellow : .white)
-                .frame(width: 44, height: 44)
+                .frame(width: 48, height: 48)
                 .background(Color.white.opacity(active ? 0.22 : 0.12))
                 .clipShape(Circle())
                 .contentShape(Circle())
@@ -487,7 +494,7 @@ struct ContentView: View {
                                 .font(.footnote.bold())
                                 .foregroundColor(selectedParam == kind ? .yellow : .white)
                         }
-                        .frame(minWidth: 64, minHeight: 40)
+                        .frame(minWidth: 64, minHeight: 44)
                         .background(Color.white.opacity(selectedParam == kind ? 0.16 : 0.07))
                         .cornerRadius(10)
                         .contentShape(Rectangle())
@@ -500,7 +507,7 @@ struct ContentView: View {
                         .font(.footnote.bold())
                         .foregroundColor(camera.manualExposure ? .yellow : .white)
                 }
-                .frame(minWidth: 52, minHeight: 40)
+                .frame(minWidth: 52, minHeight: 44)
                 .background(Color.white.opacity(0.07)).cornerRadius(10)
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -513,7 +520,7 @@ struct ContentView: View {
                         .font(.footnote.bold())
                         .foregroundColor(camera.manualWhiteBalance ? .yellow : .white)
                 }
-                .frame(minWidth: 52, minHeight: 40)
+                .frame(minWidth: 52, minHeight: 44)
                 .background(Color.white.opacity(0.07)).cornerRadius(10)
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -521,7 +528,7 @@ struct ContentView: View {
                     camera.applyManualSettings()
                 }
             }
-            paramSlider.frame(height: 40)
+            paramSlider.frame(height: 44)
         }
         .padding(.horizontal, 14)
     }
@@ -588,24 +595,6 @@ struct ContentView: View {
             return String(format: "%.0fs", camera.shutterSeconds)
         }
         return "1/\(Int((1.0 / camera.shutterSeconds).rounded()))"
-    }
-
-    // MARK: - 模式横滑条（原生同款位置；第一版只有照片，其余明示未做）
-    private var modeStrip: some View {
-        HStack(spacing: 26) {
-            ForEach(["慢动作", "视频", "照片", "人像", "全景"], id: \.self) { mode in
-                Text(mode)
-                    .font(.footnote.bold())
-                    .foregroundColor(mode == "照片" ? .yellow : .gray)
-                    .frame(minHeight: 36)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        if mode != "照片" {
-                            camera.statusMessage = "\(mode)模式还没做，第一版只有照片"
-                        }
-                    }
-            }
-        }
     }
 
     // MARK: - 底部：相册缩略图 / 大快门 / 翻转相机（原生同款）

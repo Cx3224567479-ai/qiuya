@@ -66,6 +66,15 @@ enum AspectRatio: String, CaseIterable, Identifiable {
         case .sixteenNine: return 9.0 / 16.0
         }
     }
+    /// iOS 26 方形前置传感器的动态宽高比（竖屏取景：4:3 即 3x4）
+    @available(iOS 26.0, *)
+    var dynamicRatio: AVCaptureDevice.AspectRatio {
+        switch self {
+        case .fourThree: return .ratio3x4
+        case .square: return .ratio1x1
+        case .sixteenNine: return .ratio9x16
+        }
+    }
     var next: AspectRatio {
         switch self {
         case .fourThree: return .square
@@ -163,6 +172,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
             self.configurePhotoOutput()
             self.session.commitConfiguration()
+            self.applyConnectionSettings()
             self.session.startRunning()
             DispatchQueue.main.async { self.isRunning = self.session.isRunning }
         }
@@ -170,7 +180,10 @@ final class CameraManager: NSObject, ObservableObject {
 
     private func makeDevice(for lens: LensKind) -> AVCaptureDevice? {
         if isFrontCamera {
-            return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+            // iPhone 17 前置是方形传感器，API 里是 .builtInUltraWideCamera；
+            // 按旧前置 .builtInWideAngleCamera 取会拿到兼容格式，比例/FOV 都不对。
+            return AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .front)
+                ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
         }
         return AVCaptureDevice.default(lens.deviceType, for: .video, position: .back)
             ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
@@ -219,10 +232,76 @@ final class CameraManager: NSObject, ObservableObject {
             } else if let old = self.videoInput {
                 self.session.addInput(old)
             }
+            if self.isFrontCamera { self.applyFrontDynamicAspect(to: device) }
             self.configurePhotoOutput()
             self.session.commitConfiguration()
+            self.applyConnectionSettings()
             self.applyManualSettings()
             DispatchQueue.main.async { self.lens = newLens }
+        }
+    }
+
+    /// 宽高比变更时（界面 onChange 调用）：前置方形传感器同步裁切比例
+    func aspectDidChange() {
+        guard isFrontCamera, let device = currentDevice else { return }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.session.beginConfiguration()
+            self.applyFrontDynamicAspect(to: device)
+            self.configurePhotoOutput()
+            self.session.commitConfiguration()
+            self.applyConnectionSettings()
+            self.applyManualSettings()
+        }
+    }
+
+    /// 前置方形传感器（iPhone 17）：选支持所选宽高比、照片尺寸最大的格式，
+    /// 再用 dynamicAspectRatio 从方形传感器裁出该比例，预览与成片一致、不拉伸。
+    /// 旧前置（4:3 传感器）无此 API，跳过，靠取景框 + 拍后裁切。
+    private func applyFrontDynamicAspect(to device: AVCaptureDevice) {
+        guard #available(iOS 26.0, *) else { return }
+        let ratio = aspect.dynamicRatio
+        let candidates = device.formats.filter {
+            $0.supportedDynamicAspectRatios.contains(ratio)
+        }
+        guard !candidates.isEmpty else { return }
+        // 照片尺寸最大优先（4032 档只支持 3x4/4x3，1:1/9:16 自动落到次档）
+        let best = candidates.max(by: {
+            let a = $0.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
+            let b = $1.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
+            if a != b { return a < b }
+            return Int($0.formatDescription.dimensions.width)
+                < Int($1.formatDescription.dimensions.width)
+        })
+        guard let best else { return }
+        do {
+            try device.lockForConfiguration()
+            if device.activeFormat != best { device.activeFormat = best }
+            _ = device.setDynamicAspectRatio(ratio)
+            device.unlockForConfiguration()
+        } catch {
+            print("[Camera] 前置动态宽高比设置失败: \(error)")
+        }
+    }
+
+    /// 预览与成片连接统一：竖屏 90 度；预览前置镜像（原生同款），成片不镜像。
+    /// 每次换输入连接都会重建，必须重新套，否则前置比例/方向会漂。
+    private func applyConnectionSettings() {
+        if let connection = previewLayer?.connection {
+            Self.configure(connection, mirrored: isFrontCamera)
+        }
+        if let connection = photoOutput.connection(with: .video) {
+            Self.configure(connection, mirrored: false)
+        }
+    }
+
+    static func configure(_ connection: AVCaptureConnection, mirrored: Bool) {
+        if connection.isVideoRotationAngleSupported(90) {
+            connection.videoRotationAngle = 90
+        }
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = mirrored
         }
     }
 
@@ -447,6 +526,8 @@ final class CameraManager: NSObject, ObservableObject {
         guard let image = UIImage(data: data) else { return nil }
         let size = image.size // 已含方向，竖屏宽<高
         let targetRatio = aspect.portraitRatio
+        // 已是目标比例（如前置动态宽高比裁好的）直接用原图，不重复裁切重编码
+        if abs(size.width / size.height - targetRatio) < 0.01 { return nil }
         var cropSize = size
         if size.width / size.height > targetRatio {
             cropSize.width = size.height * targetRatio
