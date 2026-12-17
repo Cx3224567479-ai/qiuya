@@ -92,6 +92,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var livePhotoOn = false
     @Published var lens: LensKind = .wide
     @Published var flashMode: AVCaptureDevice.FlashMode = .off
+    /// 当前镜头是否支持强制闪光（不支持时界面灰显，拍照自动降为关）
+    @Published var flashSupported = true
     @Published var statusMessage: String = ""
     @Published var lastSavedInfo: String = ""
     @Published var aspect: AspectRatio = .fourThree
@@ -134,6 +136,7 @@ final class CameraManager: NSObject, ObservableObject {
         var liveMovieDone = false
         var aspect: AspectRatio = .fourThree
         var isProRAW = false
+        var isFallbackRetry = false
     }
 
     var currentDevice: AVCaptureDevice? { videoInput?.device }
@@ -177,6 +180,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
             self.configurePhotoOutput()
             self.session.commitConfiguration()
+            self.refreshFlashSupport()
             self.applyConnectionSettings()
             self.session.startRunning()
             DispatchQueue.main.async {
@@ -203,21 +207,20 @@ final class CameraManager: NSObject, ObservableObject {
         switchLens(to: lens)
     }
 
-    /// 配置照片输出：画质开满、ProRAW、实况、深度/人像遮罩（HEIC 档用）
+    /// 配置照片输出：只开当前格式真正需要的功能，其余明确关掉。
+    /// 旧版 ProRAW/实况/深度/人像遮罩全开，超广角+闪光时管线超载，
+    /// 真机报 Cannot Record（-11803）；且换镜头后旧功能的 enabled 残留不关，
+    /// settings 里再请求当前镜头不支持的深度/遮罩也会失败。
     private func configurePhotoOutput() {
         photoOutput.maxPhotoQualityPrioritization = .quality
-        if photoOutput.isAppleProRAWSupported {
-            photoOutput.isAppleProRAWEnabled = true
-        }
-        if photoOutput.isLivePhotoCaptureSupported {
-            photoOutput.isLivePhotoCaptureEnabled = true
-        }
-        if photoOutput.isDepthDataDeliverySupported {
-            photoOutput.isDepthDataDeliveryEnabled = true
-        }
-        if photoOutput.isPortraitEffectsMatteDeliverySupported {
-            photoOutput.isPortraitEffectsMatteDeliveryEnabled = true
-        }
+        photoOutput.isAppleProRAWEnabled =
+            format.isProRAW && photoOutput.isAppleProRAWSupported
+        photoOutput.isLivePhotoCaptureEnabled =
+            format.livePhotoAllowed && photoOutput.isLivePhotoCaptureSupported
+        photoOutput.isDepthDataDeliveryEnabled =
+            format == .heic12 && photoOutput.isDepthDataDeliverySupported
+        photoOutput.isPortraitEffectsMatteDeliveryEnabled =
+            format == .heic12 && photoOutput.isPortraitEffectsMatteDeliverySupported
         // 请求当前镜头支持的最大尺寸（不按原生相机的 1x 限制自我阉割）
         if let device = currentDevice,
            let largest = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
@@ -243,6 +246,7 @@ final class CameraManager: NSObject, ObservableObject {
             if self.isFrontCamera { self.applyFrontDynamicAspect(to: device) }
             self.configurePhotoOutput()
             self.session.commitConfiguration()
+            self.refreshFlashSupport()
             self.applyConnectionSettings()
             self.applyManualSettings()
             DispatchQueue.main.async { self.lens = newLens }
@@ -258,8 +262,38 @@ final class CameraManager: NSObject, ObservableObject {
             self.applyFrontDynamicAspect(to: device)
             self.configurePhotoOutput()
             self.session.commitConfiguration()
+            self.refreshFlashSupport()
             self.applyConnectionSettings()
             self.applyManualSettings()
+        }
+    }
+
+    /// 格式变更时（界面 onChange 调用）：按新格式重配输出功能开关
+    func formatDidChange() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.session.beginConfiguration()
+            self.configurePhotoOutput()
+            self.session.commitConfiguration()
+            self.refreshFlashSupport()
+            self.applyConnectionSettings()
+        }
+    }
+
+    /// 刷新当前镜头闪光支持状态（commit 后 supportedFlashModes 才准）
+    private func refreshFlashSupport() {
+        let supported = photoOutput.supportedFlashModes.contains(.on)
+        DispatchQueue.main.async { self.flashSupported = supported }
+    }
+
+    /// 闪光只有强制开/关闭两档；当前镜头不支持时明示，不假装开了
+    func toggleFlash() {
+        if flashMode == .on {
+            flashMode = .off
+        } else if flashSupported {
+            flashMode = .on
+        } else {
+            statusMessage = "这颗镜头不支持闪光灯"
         }
     }
 
@@ -508,42 +542,93 @@ final class CameraManager: NSObject, ObservableObject {
         check()
     }
 
-    private func performCapture() {
-        let settings: AVCapturePhotoSettings
-        if format.isProRAW {
-            // 找 ProRAW 像素格式
-            guard let rawFormat = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
-                AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
-            }) else {
-                DispatchQueue.main.async {
-                    self.statusMessage = "这颗镜头不支持 ProRAW，已改用 HEIC"
+    /// 拍照前逐项按当前设备能力钳制设置：
+    /// 闪光看 supportedFlashModes、深度/遮罩看 supported+enabled、实况看 supported+enabled+未挂起、
+    /// 尺寸只从 activeFormat.supportedMaxPhotoDimensions 里挑且不超过输出上限、编码看可用列表。
+    /// isFallbackRetry 为安全重拍：HEIC、关闪光、balanced、无实况/深度/遮罩、12MP 尺寸。
+    private func performCapture(isFallbackRetry: Bool = false) {
+        // Cannot Record（-11803）常见于 session 没在跑/管线没数据，先确保在跑
+        guard session.isRunning else {
+            session.startRunning()
+            if !isFallbackRetry {
+                sessionQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.performCapture(isFallbackRetry: true)
                 }
-                captureHEIC()
+            } else {
+                DispatchQueue.main.async {
+                    self.statusMessage = "拍照失败：相机未运行（错误码 -11803），请重开 App 再试"
+                }
+            }
+            return
+        }
+
+        let effectiveFormat: CaptureFormat = isFallbackRetry ? .heic12 : format
+        // 闪光钳制：不支持强制开的镜头自动降为关并明示
+        var effectiveFlash = flashMode
+        if effectiveFlash == .on, !photoOutput.supportedFlashModes.contains(.on) {
+            effectiveFlash = .off
+            DispatchQueue.main.async {
+                self.flashSupported = false
+                self.statusMessage = "这颗镜头不支持闪光灯，已关闪光拍摄"
+            }
+        }
+        if isFallbackRetry { effectiveFlash = .off }
+
+        let settings: AVCapturePhotoSettings
+        if effectiveFormat.isProRAW {
+            guard photoOutput.isAppleProRAWEnabled,
+                  let rawFormat = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
+                      AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
+                  }) else {
+                DispatchQueue.main.async {
+                    self.statusMessage = "这颗镜头不支持 ProRAW，已改用 HEIC 安全设置重拍"
+                }
+                performCapture(isFallbackRetry: true)
                 return
             }
             settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
-            // ProRAW 系统规则：不能带实况、人像遮罩会自动关，这里不设置
-        } else {
+            // ProRAW 系统规则：不能带实况/人像遮罩，这里不设置
+        } else if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
-            // HEIC 12MP 档：可带实况 + 深度 + 人像遮罩（原生人像模式才给的，这里普通拍照也给）
-            if format == .heic12 {
-                if photoOutput.isDepthDataDeliveryEnabled {
-                    settings.isDepthDataDeliveryEnabled = true
-                    settings.embedsDepthDataInPhoto = true
-                }
-                if photoOutput.isPortraitEffectsMatteDeliveryEnabled {
-                    settings.isPortraitEffectsMatteDeliveryEnabled = true
-                    settings.embedsPortraitEffectsMatteInPhoto = true
-                }
+        } else {
+            settings = AVCapturePhotoSettings()
+        }
+
+        if effectiveFormat == .heic12, !isFallbackRetry {
+            // 深度/人像遮罩是附加信息：当前镜头真支持且已启用才请求；
+            // 闪光开时不带（超广角微距+闪光+深度是 Cannot Record 的高危组合）
+            if effectiveFlash == .off,
+               photoOutput.isDepthDataDeliverySupported,
+               photoOutput.isDepthDataDeliveryEnabled {
+                settings.isDepthDataDeliveryEnabled = true
+                settings.embedsDepthDataInPhoto = true
+            }
+            if effectiveFlash == .off,
+               photoOutput.isPortraitEffectsMatteDeliverySupported,
+               photoOutput.isPortraitEffectsMatteDeliveryEnabled {
+                settings.isPortraitEffectsMatteDeliveryEnabled = true
+                settings.embedsPortraitEffectsMatteInPhoto = true
             }
         }
 
-        settings.flashMode = flashMode
-        settings.photoQualityPrioritization = .quality
-        settings.maxPhotoDimensions = chosenDimensions(for: format)
+        settings.flashMode = effectiveFlash
+        settings.photoQualityPrioritization = isFallbackRetry ? .balanced : .quality
+        let dimensions = chosenDimensions(for: effectiveFormat)
+        // 输出上限必须罩得住本次请求尺寸，否则先抬上限再拍
+        let outputMax = photoOutput.maxPhotoDimensions
+        if Int(dimensions.width) * Int(dimensions.height)
+            > Int(outputMax.width) * Int(outputMax.height) {
+            session.beginConfiguration()
+            photoOutput.maxPhotoDimensions = dimensions
+            session.commitConfiguration()
+            applyConnectionSettings()
+        }
+        settings.maxPhotoDimensions = dimensions
 
-        let wantsLive = livePhotoOn && livePhotoAllowedNow
+        let wantsLive = !isFallbackRetry && livePhotoOn && livePhotoAllowedNow
+            && photoOutput.isLivePhotoCaptureSupported
             && photoOutput.isLivePhotoCaptureEnabled
+            && !photoOutput.isLivePhotoCaptureSuspended
         if wantsLive {
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString + ".mov")
@@ -552,18 +637,23 @@ final class CameraManager: NSObject, ObservableObject {
 
         pendingCaptures[settings.uniqueID] = PendingCapture(
             photoData: nil, liveMovieURL: settings.livePhotoMovieFileURL,
-            expectsLiveMovie: wantsLive, aspect: aspect, isProRAW: format.isProRAW)
+            expectsLiveMovie: wantsLive, aspect: aspect,
+            isProRAW: effectiveFormat.isProRAW, isFallbackRetry: isFallbackRetry)
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
-    private func captureHEIC() {
-        let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
-        settings.flashMode = flashMode
-        settings.photoQualityPrioritization = .quality
-        settings.maxPhotoDimensions = chosenDimensions(for: .heic48)
-        pendingCaptures[settings.uniqueID] = PendingCapture(
-            photoData: nil, liveMovieURL: nil, expectsLiveMovie: false)
-        photoOutput.capturePhoto(with: settings, delegate: self)
+    /// 错误信息中文化 + 带错误码，方便下次定位
+    static func captureErrorText(_ error: Error) -> String {
+        let nsError = error as NSError
+        let reason: String
+        switch nsError.code {
+        case -11803: reason = "相机管线无数据（Cannot Record）"
+        case -11800: reason = "未知错误"
+        case -11801: reason = "系统内存不足"
+        case -11819: reason = "相机被其他 App 占用或已中断"
+        default: reason = error.localizedDescription
+        }
+        return "\(reason)（错误码 \(nsError.code)）"
     }
 
     /// 按目标像素数从当前镜头支持的尺寸里挑最接近的一档
@@ -664,8 +754,21 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                      error: Error?) {
         let id = photo.resolvedSettings.uniqueID
         if let error {
-            DispatchQueue.main.async { self.statusMessage = "拍照失败：\(error.localizedDescription)" }
+            let wasFallback = pendingCaptures[id]?.isFallbackRetry ?? true
             pendingCaptures[id] = nil
+            if !wasFallback {
+                // 原设置失败（如超广角+闪光+深度管线超载）：自动用安全设置重拍一次，不让用户白按
+                DispatchQueue.main.async {
+                    self.statusMessage = "原设置拍照失败：\(Self.captureErrorText(error))，已自动用安全设置重拍"
+                }
+                sessionQueue.async { [weak self] in
+                    self?.performCapture(isFallbackRetry: true)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.statusMessage = "拍照失败：\(Self.captureErrorText(error))"
+                }
+            }
             return
         }
         guard let data = photo.fileDataRepresentation() else {

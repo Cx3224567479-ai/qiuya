@@ -117,6 +117,7 @@ struct ContentView: View {
         }
         .onDisappear { level.stop() }
         .onChange(of: camera.format) { _, newFormat in
+            camera.formatDidChange()
             if !newFormat.livePhotoAllowed { camera.livePhotoOn = false }
             if newFormat.isProRAW && camera.aspect != .fourThree {
                 camera.aspect = .fourThree
@@ -345,10 +346,11 @@ struct ContentView: View {
                     camera.livePhotoOn.toggle()
                 }
             }
-            // 闪光灯只有强制开和关闭两档，不要自动
-            topIcon(camera.flashMode == .on ? "bolt.fill" : "bolt.slash",
-                    color: camera.flashMode == .on ? .yellow : .white) {
-                camera.flashMode = camera.flashMode == .on ? .off : .on
+            // 闪光灯只有强制开和关闭两档，不要自动；当前镜头不支持时灰显
+            topIcon(camera.flashMode == .on && camera.flashSupported ? "bolt.fill" : "bolt.slash",
+                    color: !camera.flashSupported ? .gray
+                        : (camera.flashMode == .on ? .yellow : .white)) {
+                camera.toggleFlash()
             }
             // 宽高比循环：4:3 -> 1:1 -> 16:9（原生同款）
             if !camera.format.isProRAW {
