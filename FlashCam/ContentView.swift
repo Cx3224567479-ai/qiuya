@@ -212,7 +212,11 @@ struct ContentView: View {
                     }
                 }
                 .contentShape(Rectangle())
-                .onTapGesture { location in
+                .gesture(DragGesture(minimumDistance: 0).onEnded { value in
+                    let location = value.startLocation
+                    // 拖动距离大的是滑控制栏手势，不当点按对焦
+                    guard abs(value.translation.width) < 12,
+                          abs(value.translation.height) < 12 else { return }
                     focusPoint = location
                     focusLocked = false
                     // 原生对焦框动画：大框收缩定格，停留后淡出
@@ -229,7 +233,7 @@ struct ContentView: View {
                         }
                     }
                     camera.focus(atLayerPoint: location, in: CGSize(width: width, height: height))
-                }
+                })
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 40)
                         .onEnded { value in
@@ -331,7 +335,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private func focusOverlay(width: CGFloat) -> some View {
-        if let focusPoint {
+        if let point = focusPoint {
             ZStack {
                 RoundedRectangle(cornerRadius: 2)
                     .stroke(Color.yellow, lineWidth: 1.5)
@@ -350,7 +354,7 @@ struct ContentView: View {
                         .font(.body).foregroundColor(.yellow)
                         .frame(width: 44, height: 72)
                         .contentShape(Rectangle())
-                        .offset(x: focusPoint.x > width - 110 ? -62 : 62,
+                        .offset(x: point.x > width - 110 ? -62 : 62,
                                 y: CGFloat(-camera.exposureBias) * 14)
                         .gesture(
                             DragGesture(minimumDistance: 0)
@@ -375,7 +379,7 @@ struct ContentView: View {
                         )
                 }
             }
-            .position(x: focusPoint.x, y: focusPoint.y)
+            .position(x: point.x, y: point.y)
         }
     }
 

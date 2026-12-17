@@ -380,7 +380,7 @@ final class CameraManager: NSObject, ObservableObject {
                 photoOutput.maxPhotoDimensions = largest
             }
         } else {
-            photoOutput.isHighResolutionCaptureEnabled = photoOutput.isHighResolutionCaptureSupported
+            photoOutput.isHighResolutionCaptureEnabled = true
         }
     }
 
@@ -644,8 +644,13 @@ final class CameraManager: NSObject, ObservableObject {
 
     static func configure(_ connection: AVCaptureConnection, mirrored: Bool,
                           angle: CGFloat? = nil) {
-        if let angle, connection.isVideoRotationAngleSupported(angle) {
-            connection.videoRotationAngle = angle
+        if #available(iOS 17.0, *) {
+            if let angle, connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
+        } else if connection.isVideoOrientationSupported {
+            // iOS 15/16 降级：界面锁竖屏，固定竖屏方向
+            connection.videoOrientation = .portrait
         }
         if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false
