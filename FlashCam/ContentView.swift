@@ -62,14 +62,15 @@ struct ContentView: View {
     @State private var focusLocked = false
     @AppStorage("showGrid") private var showGrid = false
     @AppStorage("showLevel") private var showLevel = false
-    @State private var selectedParam: ParamKind = .shutter
-    @State private var activeDial: ParamKind? = nil
-    @State private var lastDialTick: Int = -1
+    /// 当前展开直条滑杆的参数；nil 为收起。再点同一按钮收起，点其他按钮切换。
+    @State private var selectedParam: ParamKind? = nil
+    /// 上一次已震动的档位（参数+档位序号），同档内拖动不重复震
+    @State private var lastHapticParam: ParamKind? = nil
+    @State private var lastHapticStep: Int = -1
+    @State private var selectionHaptic = UISelectionFeedbackGenerator()
     @State private var pinchBaseZoom: CGFloat? = nil
     @State private var burstCount = 0
     @State private var countdownTask: Task<Void, Never>? = nil
-    @State private var dialStartFraction: Double? = nil
-    @State private var dialStartAngle: Double? = nil
     @State private var countdown: Int? = nil
     @State private var shutterPressed = false
     @State private var burstTask: Task<Void, Never>? = nil
@@ -90,11 +91,6 @@ struct ContentView: View {
     @State private var vfPressCancelled = false
     @State private var vfTimerTask: Task<Void, Never>? = nil
     @State private var pinchActive = false
-    // 参数按钮统一手势状态：点按切换、长按出拨盘共用一个 DragGesture
-    @State private var paramPressKind: ParamKind? = nil
-    @State private var paramPressID = 0
-    @State private var paramPressCancelled = false
-    @State private var paramTimerTask: Task<Void, Never>? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -103,10 +99,10 @@ struct ContentView: View {
                     topBar
                         .frame(height: 54)
                     viewfinder(maxWidth: geo.size.width,
-                               maxHeight: geo.size.height - 54 - 52 - (showParams ? 56 : 0) - 104)
+                               maxHeight: geo.size.height - 54 - 52 - (showParams ? (selectedParam == nil ? 56 : 112) : 0) - 104)
                     lensBar.frame(height: 52)
                     if showParams {
-                        parameterBar.frame(height: 56)
+                        parameterBar.frame(height: selectedParam == nil ? 56 : 112)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     shutterBar.frame(height: 104)
@@ -245,7 +241,7 @@ struct ContentView: View {
                                 withAnimation(.easeOut(duration: 0.22)) { showParams = true }
                             } else if value.translation.height > 40
                                 && abs(value.translation.width) < 60 {
-                                withAnimation(.easeOut(duration: 0.22)) { showParams = false }
+                                withAnimation(.easeOut(duration: 0.22)) { showParams = false; selectedParam = nil }
                             } else if abs(value.translation.width) < 12
                                 && abs(value.translation.height) < 12 {
                                 tapFocus(at: value.startLocation,
@@ -698,297 +694,304 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 手动参数条（五按钮各自长按出半圆拨盘，仿苹果弧形调节）
-    private var parameterBar: some View {
-        GeometryReader { geo in
-            let spacing: CGFloat = 8
-            let buttonWidth = (geo.size.width - spacing * 4) / 5
-            ZStack(alignment: .topLeading) {
-                HStack(spacing: spacing) {
-                    ForEach(Array(ParamKind.allCases.enumerated()), id: \.element) { index, kind in
-                        paramButton(kind: kind, index: index,
-                                    buttonWidth: buttonWidth, barWidth: geo.size.width)
-                            .frame(width: buttonWidth, height: 56)
-                    }
-                }
-                .coordinateSpace(name: "paramBar")
+    // MARK: - 手动参数条（点按按钮展开横向直条滑杆，离散档位吸附+逐档震动）
+    // 离散档位表：快门标准档、ISO 三分之一档、色温 100K 一档
+    private static let shutterSteps: [Double] =
+        [8000, 4000, 2000, 1000, 500, 250, 125, 60, 30, 15, 8, 4, 2, 1].map { 1.0 / $0 }
+    private static let isoSteps: [Float] =
+        [25, 32, 40, 50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640,
+         800, 1000, 1250, 1600, 2000, 2500, 3200]
+    private static let temperatureSteps: [Float] =
+        stride(from: 2500, through: 8000, by: 100).map { Float($0) }
 
-                if let kind = activeDial,
-                   let index = ParamKind.allCases.firstIndex(of: kind) {
-                    let centerX = CGFloat(index) * (buttonWidth + spacing) + buttonWidth / 2
-                    // 边缘按钮的半圆盘向内收，不出屏
-                    let dialCenterX = min(max(centerX, 98), geo.size.width - 98)
-                    dialView(kind: kind)
-                        .offset(x: dialCenterX - 96, y: -112)
-                        .transition(.scale(scale: 0.85, anchor: .bottom).combined(with: .opacity))
-                        .allowsHitTesting(false)
-                        .zIndex(10)
+    private var parameterBar: some View {
+        VStack(spacing: 0) {
+            if let kind = selectedParam {
+                sliderRow(kind: kind)
+                    .frame(height: 56)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            HStack(spacing: 8) {
+                ForEach(ParamKind.allCases, id: \.self) { kind in
+                    paramButton(kind: kind)
                 }
             }
-            .frame(width: geo.size.width, height: 56, alignment: .top)
+            .frame(height: 56)
         }
         .padding(.horizontal, 14)
     }
 
-    private func paramButton(kind: ParamKind, index: Int,
-                             buttonWidth: CGFloat, barWidth: CGFloat) -> some View {
-        let isActive = activeDial == kind
+    private func paramButton(kind: ParamKind) -> some View {
+        let isExpanded = selectedParam == kind
         let isManual: Bool = {
             switch kind {
             case .shutter, .iso, .exposure: return camera.manualExposure
             case .temperature, .whiteBalance: return camera.manualWhiteBalance
             }
         }()
-        return VStack(spacing: 1) {
-            Text(kind.rawValue).font(.caption2).foregroundColor(.gray)
-            Text(paramValueText(kind))
-                .font(.footnote.bold())
-                .foregroundColor(isActive || isManual ? .yellow : .white)
-                .lineLimit(1).minimumScaleFactor(0.8)
+        return Button {
+            selectionHaptic.prepare()
+            selectionHaptic.selectionChanged()
+            withAnimation(.easeOut(duration: 0.2)) {
+                selectedParam = isExpanded ? nil : kind
+            }
+            // 展开新参数时重置档位震动记忆，第一下拖动到当前档也会有反馈
+            lastHapticParam = nil
+            lastHapticStep = -1
+        } label: {
+            VStack(spacing: 1) {
+                Text(kind.rawValue).font(.caption2)
+                    .foregroundColor(isExpanded ? .yellow : .gray)
+                Text(paramValueText(kind))
+                    .font(.footnote.bold())
+                    .foregroundColor(isExpanded || isManual ? .yellow : .white)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.white.opacity(isExpanded ? 0.24 : 0.07))
+            .cornerRadius(10)
+            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.white.opacity(isActive ? 0.24 : (selectedParam == kind ? 0.16 : 0.07)))
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(kind.rawValue)，\(paramValueText(kind))，点按\(isExpanded ? "收起" : "展开")调节")
+    }
+
+    /// 直条调节行：左数值、中间横向滑杆、右自动/M 切换。
+    /// 曝光/白平衡是两档参数，只给自动/M 大按钮，不假装连续滑杆。
+    @ViewBuilder
+    private func sliderRow(kind: ParamKind) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(kind.rawValue).font(.caption2).foregroundColor(.gray)
+                Text(sliderValueText(kind))
+                    .font(.subheadline.bold()).foregroundColor(.yellow)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(width: 72, alignment: .leading)
+
+            switch kind {
+            case .shutter, .iso, .temperature:
+                VStack(spacing: 0) {
+                    Slider(value: stepBinding(kind: kind),
+                           in: 0...Double(stepCount(kind: kind) - 1),
+                           step: 1,
+                           onEditingChanged: { editing in
+                               if editing { selectionHaptic.prepare() }
+                           })
+                    .tint(.yellow)
+                    HStack {
+                        Text(stepLabel(kind: kind, index: 0))
+                        Spacer()
+                        Text(stepLabel(kind: kind, index: stepCount(kind: kind) - 1))
+                    }
+                    .font(.caption2).foregroundColor(.gray)
+                }
+            case .exposure, .whiteBalance:
+                Text(kind == .exposure
+                     ? "\(stepLabel(kind: .shutter, index: currentStepIndex(kind: .shutter))) · ISO \(stepLabel(kind: .iso, index: currentStepIndex(kind: .iso)))"
+                     : "\(stepLabel(kind: .temperature, index: currentStepIndex(kind: .temperature)))")
+                    .font(.footnote).foregroundColor(.gray)
+                    .frame(maxWidth: .infinity)
+            }
+
+            autoManualToggle(kind: kind)
+        }
+        .padding(.horizontal, 4)
+    }
+
+    /// 自动 / M 两段切换，点按立刻生效并轻震一次
+    private func autoManualToggle(kind: ParamKind) -> some View {
+        let isManual: Bool = {
+            switch kind {
+            case .shutter, .iso, .exposure: return camera.manualExposure
+            case .temperature, .whiteBalance: return camera.manualWhiteBalance
+            }
+        }()
+        return HStack(spacing: 0) {
+            toggleSegment(title: "自动", active: !isManual) {
+                setManual(kind: kind, manual: false)
+            }
+            toggleSegment(title: "M", active: isManual) {
+                setManual(kind: kind, manual: true)
+            }
+        }
+        .background(Color.white.opacity(0.1))
         .cornerRadius(10)
-        .contentShape(Rectangle())
-        // 统一手势：点按切换手动/自动，长按 0.35 秒出半圆拨盘拖动调节。
-        // 旧版 onTapGesture + simultaneous 长按序列互相抢，点按经常不生效；
-        // 快门/ISO/色温点按还只弹提示不切换功能，用户感知就是按钮坏了。
-        .gesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .named("paramBar"))
-                .onChanged { value in
-                    if activeDial == kind {
-                        updateDial(kind: kind, index: index, buttonWidth: buttonWidth,
-                                   barWidth: barWidth, location: value.location)
-                        return
-                    }
-                    if paramPressKind != kind {
-                        paramPressKind = kind
-                        paramPressCancelled = false
-                        paramPressID += 1
-                        let id = paramPressID
-                        paramTimerTask?.cancel()
-                        paramTimerTask = Task {
-                            try? await Task.sleep(nanoseconds: 350_000_000)
-                            guard !Task.isCancelled else { return }
-                            await MainActor.run {
-                                guard paramPressKind == kind, paramPressID == id,
-                                      !paramPressCancelled, activeDial == nil else { return }
-                                withAnimation(.easeOut(duration: 0.18)) { activeDial = kind }
-                                selectedParam = kind
-                                lastDialTick = -1
-                                dialStartFraction = nil
-                                dialStartAngle = nil
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            }
-                        }
-                    } else if abs(value.translation.width) > 18
-                        || abs(value.translation.height) > 18 {
-                        // 还没长按够就明显移动：这次既不算点按也不出拨盘
-                        paramPressCancelled = true
-                        paramTimerTask?.cancel()
-                    }
-                }
-                .onEnded { value in
-                    paramTimerTask?.cancel()
-                    if activeDial == kind {
-                        // 拨盘松手只关拨盘，绝不顺带触发点按切换
-                        withAnimation(.easeIn(duration: 0.15)) { activeDial = nil }
-                        dialStartFraction = nil
-                        dialStartAngle = nil
-                    } else if paramPressKind == kind, !paramPressCancelled,
-                              abs(value.translation.width) < 18,
-                              abs(value.translation.height) < 18 {
-                        tapParam(kind)
-                    }
-                    if paramPressKind == kind { paramPressKind = nil }
-                    paramPressCancelled = false
-                }
+    }
+
+    private func toggleSegment(title: String, active: Bool,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.footnote.bold())
+                .foregroundColor(active ? .black : .white)
+                .frame(width: 46, height: 44)
+                .background(active ? Color.yellow : Color.clear)
+                .cornerRadius(10)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func setManual(kind: ParamKind, manual: Bool) {
+        selectionHaptic.prepare()
+        selectionHaptic.selectionChanged()
+        lastHapticParam = nil
+        lastHapticStep = -1
+        switch kind {
+        case .shutter, .iso, .exposure:
+            camera.setManualExposure(manual)
+            if manual {
+                // 切手动时把种子值吸附到标准档，滑杆位置与数值一致
+                camera.shutterSeconds = Self.shutterSteps[nearestShutterIndex(camera.shutterSeconds)]
+                camera.iso = Self.isoSteps[nearestISOIndex(camera.iso)]
+                camera.applyManualSettings()
+            }
+            camera.statusMessage = manual ? "手动曝光开，拖直条调节" : "自动曝光"
+        case .temperature, .whiteBalance:
+            camera.setManualWhiteBalance(manual)
+            if manual {
+                camera.colorTemperature =
+                    Self.temperatureSteps[nearestTemperatureIndex(camera.colorTemperature)]
+                camera.applyManualSettings()
+            }
+            camera.statusMessage = manual ? "手动白平衡开，拖直条调节" : "自动白平衡"
+        }
+    }
+
+    // MARK: - 离散档位：吸附、数值、逐档震动
+    private func stepCount(kind: ParamKind) -> Int {
+        switch kind {
+        case .shutter: return Self.shutterSteps.count
+        case .iso: return Self.isoSteps.count
+        case .temperature: return Self.temperatureSteps.count
+        case .exposure, .whiteBalance: return 2
+        }
+    }
+
+    private func nearestShutterIndex(_ seconds: Double) -> Int {
+        let clamped = min(max(seconds.isFinite ? seconds : 1.0 / 125.0, 1.0 / 8000.0), 1.0)
+        return Self.shutterSteps.enumerated().min {
+            abs(log2($0.element) - log2(clamped)) < abs(log2($1.element) - log2(clamped))
+        }?.offset ?? 6
+    }
+
+    private func nearestISOIndex(_ iso: Float) -> Int {
+        let clamped = min(max(iso.isFinite ? iso : 100, 25), 3200)
+        return Self.isoSteps.enumerated().min {
+            abs(log2(Double($0.element)) - log2(Double(clamped)))
+                < abs(log2(Double($1.element)) - log2(Double(clamped)))
+        }?.offset ?? 6
+    }
+
+    private func nearestTemperatureIndex(_ kelvin: Float) -> Int {
+        let clamped = min(max(kelvin.isFinite ? kelvin : 5500, 2500), 8000)
+        return Int(((clamped - 2500) / 100).rounded())
+    }
+
+    private func currentStepIndex(kind: ParamKind) -> Int {
+        switch kind {
+        case .shutter:
+            return nearestShutterIndex(camera.manualExposure
+                                       ? camera.shutterSeconds : camera.actualShutterSeconds)
+        case .iso:
+            return nearestISOIndex(camera.manualExposure ? camera.iso : camera.actualISO)
+        case .temperature:
+            return nearestTemperatureIndex(camera.manualWhiteBalance
+                                           ? camera.colorTemperature
+                                           : camera.actualColorTemperature)
+        case .exposure:
+            return camera.manualExposure ? 1 : 0
+        case .whiteBalance:
+            return camera.manualWhiteBalance ? 1 : 0
+        }
+    }
+
+    private func stepLabel(kind: ParamKind, index: Int) -> String {
+        let i = min(max(index, 0), stepCount(kind: kind) - 1)
+        switch kind {
+        case .shutter:
+            let s = Self.shutterSteps[i]
+            return s >= 1 ? "1s" : "1/\(Int((1.0 / s).rounded()))"
+        case .iso:
+            return "\(Int(Self.isoSteps[i]))"
+        case .temperature:
+            return "\(Int(Self.temperatureSteps[i]))K"
+        case .exposure, .whiteBalance:
+            return i == 0 ? "自动" : "M"
+        }
+    }
+
+    private func sliderValueText(_ kind: ParamKind) -> String {
+        let label = stepLabel(kind: kind, index: currentStepIndex(kind: kind))
+        switch kind {
+        case .shutter, .iso, .exposure:
+            return camera.manualExposure ? label : "自动"
+        case .temperature, .whiteBalance:
+            return camera.manualWhiteBalance ? label : "自动"
+        }
+    }
+
+    /// 滑杆绑定到档位序号：拖动吸附整档，跨过每一档震一次，同档不重复震。
+    /// 拖滑杆自动进入对应手动模式。
+    private func stepBinding(kind: ParamKind) -> Binding<Double> {
+        Binding(
+            get: { Double(currentStepIndex(kind: kind)) },
+            set: { newValue in
+                let index = min(max(Int(newValue.rounded()), 0),
+                                stepCount(kind: kind) - 1)
+                applyStep(kind: kind, index: index)
+            }
         )
     }
 
-    /// 参数按钮点按：一致切换对应组的手动/自动，立刻生效并有状态反馈。
-    /// 快门/ISO/曝光同属手动曝光组，色温/白平衡同属手动白平衡组；
-    /// 调具体数值仍是长按半圆拨盘。
-    private func tapParam(_ kind: ParamKind) {
-        selectedParam = kind
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        switch kind {
-        case .shutter, .iso, .exposure:
-            camera.setManualExposure(!camera.manualExposure)
-            camera.statusMessage = camera.manualExposure
-                ? "手动曝光开，长按快门/ISO 沿半圆调节" : "自动曝光"
-        case .temperature, .whiteBalance:
-            camera.setManualWhiteBalance(!camera.manualWhiteBalance)
-            camera.statusMessage = camera.manualWhiteBalance
-                ? "手动白平衡开，长按色温沿半圆调节" : "自动白平衡"
+    private func applyStep(kind: ParamKind, index: Int) {
+        let stepChanged = lastHapticParam != kind || lastHapticStep != index
+        let alreadyManual: Bool = {
+            switch kind {
+            case .shutter, .iso, .exposure: return camera.manualExposure
+            case .temperature, .whiteBalance: return camera.manualWhiteBalance
+            }
+        }()
+        // 同档内拖动不重复震、不重复下发设置；自动状态下拖到当前档也要进手动
+        if !stepChanged && alreadyManual { return }
+        // 逐档震动：只有档位真的变了才震，prepare 后再 selectionChanged
+        if stepChanged {
+            selectionHaptic.prepare()
+            selectionHaptic.selectionChanged()
+            lastHapticParam = kind
+            lastHapticStep = index
         }
-    }
-
-    /// 手指在半圆弧上的角度换算成 0...1（左最小、右最大）
-    private func updateDial(kind: ParamKind, index: Int, buttonWidth: CGFloat,
-                            barWidth: CGFloat, location: CGPoint) {
-        let spacing: CGFloat = 8
-        let centerX = CGFloat(index) * (buttonWidth + spacing) + buttonWidth / 2
-        let dialCenterX = min(max(centerX, 98), barWidth - 98)
-        let dialCenterY: CGFloat = -12 // 半圆圆心在参数条上方
-        // 手指还没抬进半圆区域时不改值，避免长按初始位置跳变
-        guard location.y < dialCenterY - 6 else { return }
-        let dx = Double(location.x - dialCenterX)
-        let dy = Double(dialCenterY - location.y)
-        // 靠近圆心角度不稳，死区内不改值
-        guard hypot(dx, dy) > 28 else { return }
-        var angle = atan2(dy, dx) * 180 / .pi // 右 0°、顶 90°、左 180°
-        angle = min(max(angle, 0), 180)
-        // 增量调节：以进入半圆时的角度和当前值为起点，不跳变
-        if dialStartAngle == nil {
-            dialStartAngle = angle
-            dialStartFraction = dialFraction(kind)
-        }
-        let fraction = (dialStartFraction ?? 0)
-            + ((dialStartAngle ?? angle) - angle) / 180
-        setDialFraction(kind: kind, fraction: fraction)
-        let tick = Int(fraction * 24)
-        if tick != lastDialTick {
-            lastDialTick = tick
-            UISelectionFeedbackGenerator().selectionChanged()
-        }
-    }
-
-    private func dialFraction(_ kind: ParamKind) -> Double {
-        switch kind {
-        case .shutter:
-            let current = camera.manualExposure ? camera.shutterSeconds : camera.actualShutterSeconds
-            let clamped = min(max(current, 1.0 / 8000.0), 1.0)
-            return (log2(clamped) - log2(1.0 / 8000.0)) / (log2(1.0) - log2(1.0 / 8000.0))
-        case .iso:
-            let current = Double(camera.manualExposure ? camera.iso : camera.actualISO)
-            let clamped = min(max(current, 25), 3200)
-            return (log2(clamped) - log2(25.0)) / (log2(3200.0) - log2(25.0))
-        case .temperature:
-            let current = Double(camera.manualWhiteBalance ? camera.colorTemperature
-                                                           : camera.actualColorTemperature)
-            return (min(max(current, 2500), 8000) - 2500) / 5500
-        case .exposure:
-            return camera.manualExposure ? 0.75 : 0.25
-        case .whiteBalance:
-            return camera.manualWhiteBalance ? 0.75 : 0.25
-        }
-    }
-
-    private func setDialFraction(kind: ParamKind, fraction: Double) {
-        let f = min(max(fraction, 0), 1)
         switch kind {
         case .shutter:
             if !camera.manualExposure {
                 camera.seedManualExposureFromActual()
+                camera.iso = Self.isoSteps[nearestISOIndex(camera.iso)]
                 camera.manualExposure = true
                 camera.formatDidChange()
             }
-            camera.shutterSeconds = pow(2, log2(1.0 / 8000.0) + f * (log2(1.0) - log2(1.0 / 8000.0)))
+            camera.shutterSeconds = Self.shutterSteps[index]
             camera.applyManualSettings()
         case .iso:
             if !camera.manualExposure {
                 camera.seedManualExposureFromActual()
+                camera.shutterSeconds =
+                    Self.shutterSteps[nearestShutterIndex(camera.shutterSeconds)]
                 camera.manualExposure = true
                 camera.formatDidChange()
             }
-            camera.iso = Float(pow(2, log2(25.0) + f * (log2(3200.0) - log2(25.0))))
+            camera.iso = Self.isoSteps[index]
             camera.applyManualSettings()
         case .temperature:
             if !camera.manualWhiteBalance {
                 camera.seedManualWhiteBalanceFromActual()
                 camera.manualWhiteBalance = true
             }
-            camera.colorTemperature = Float(2500 + f * 5500)
+            camera.colorTemperature = Self.temperatureSteps[index]
             camera.applyManualSettings()
-        case .exposure:
-            // 两档迟滞，中心附近不反复切换
-            if f > 0.58 && !camera.manualExposure { camera.setManualExposure(true) }
-            else if f < 0.42 && camera.manualExposure { camera.setManualExposure(false) }
-        case .whiteBalance:
-            if f > 0.58 && !camera.manualWhiteBalance { camera.setManualWhiteBalance(true) }
-            else if f < 0.42 && camera.manualWhiteBalance { camera.setManualWhiteBalance(false) }
+        case .exposure, .whiteBalance:
+            break
         }
-    }
-
-    private func dialValueText(_ kind: ParamKind) -> String {
-        switch kind {
-        case .shutter:
-            let s = camera.manualExposure ? camera.shutterSeconds : camera.actualShutterSeconds
-            if s >= 1 { return String(format: "%.0fs", s) }
-            return s > 0 ? "1/\(Int((1.0 / s).rounded()))" : "自动"
-        case .iso:
-            return "\(Int(camera.manualExposure ? camera.iso : camera.actualISO))"
-        case .temperature:
-            return "\(Int(camera.manualWhiteBalance ? camera.colorTemperature : camera.actualColorTemperature))K"
-        case .exposure:
-            return camera.manualExposure ? "M" : "自动"
-        case .whiteBalance:
-            return camera.manualWhiteBalance ? "M" : "自动"
-        }
-    }
-
-    /// 半圆弧形拨盘：深色半透明底、弧形刻度、黄色进度与指示点、中央数值
-    private func dialView(kind: ParamKind) -> some View {
-        let fraction = dialFraction(kind)
-        let radius: CGFloat = 84
-        let center = CGPoint(x: 96, y: 100)
-        let angle = Angle(degrees: 180 - fraction * 180)
-        let dot = CGPoint(x: center.x + radius * CGFloat(cos(angle.radians)),
-                          y: center.y - radius * CGFloat(sin(angle.radians)))
-        return ZStack {
-            // 半圆底
-            Path { path in
-                path.move(to: CGPoint(x: center.x - radius - 10, y: center.y))
-                path.addArc(center: center, radius: radius + 10,
-                            startAngle: .degrees(180), endAngle: .degrees(0),
-                            clockwise: false)
-                path.closeSubpath()
-            }
-            .fill(Color.black.opacity(0.72))
-            // 刻度
-            ForEach(0...24, id: \.self) { i in
-                let a = Angle(degrees: 180 - Double(i) / 24 * 180)
-                let inner: CGFloat = i % 6 == 0 ? radius - 14 : radius - 8
-                Path { path in
-                    path.move(to: CGPoint(x: center.x + inner * CGFloat(cos(a.radians)),
-                                          y: center.y - inner * CGFloat(sin(a.radians))))
-                    path.addLine(to: CGPoint(x: center.x + radius * CGFloat(cos(a.radians)),
-                                             y: center.y - radius * CGFloat(sin(a.radians))))
-                }
-                .stroke(Double(i) / 24 <= fraction ? Color.yellow : Color.white.opacity(0.45),
-                        lineWidth: i % 6 == 0 ? 2.5 : 1.5)
-            }
-            // 黄色进度弧
-            Path { path in
-                path.addArc(center: center, radius: radius - 20,
-                            startAngle: .degrees(180),
-                            endAngle: .degrees(180 - fraction * 180),
-                            clockwise: false)
-            }
-            .stroke(Color.yellow, lineWidth: 3)
-            // 指示点
-            Circle().fill(Color.yellow)
-                .frame(width: 14, height: 14)
-                .position(dot)
-                .shadow(color: .black.opacity(0.5), radius: 3)
-            // 中央数值
-            VStack(spacing: 2) {
-                Text(kind.rawValue).font(.caption2).foregroundColor(.gray)
-                Text(dialValueText(kind)).font(.title3.bold()).foregroundColor(.white)
-            }
-            .position(x: center.x, y: center.y - 34)
-            // 两端标签
-            if kind == .exposure || kind == .whiteBalance {
-                Text("自动").font(.caption.bold())
-                    .foregroundColor(fraction < 0.5 ? .yellow : .gray)
-                    .position(x: center.x - 52, y: center.y - 12)
-                Text("M").font(.caption.bold())
-                    .foregroundColor(fraction > 0.5 ? .yellow : .gray)
-                    .position(x: center.x + 52, y: center.y - 12)
-            }
-        }
-        .frame(width: 192, height: 108)
     }
 
     private func paramValueText(_ kind: ParamKind) -> String {
