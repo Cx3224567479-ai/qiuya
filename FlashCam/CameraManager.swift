@@ -119,6 +119,11 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var proRAWSupported = true
     @Published var livePhotoSupported = true
     @Published var lastThumbnail: UIImage? = nil
+    /// 切镜头/翻转/前置构图变化时递增，界面据此清掉旧对焦框与锁定标记
+    @Published var focusResetCounter = 0
+    /// 用户长按锁定的状态（设备内部 autoFocus 扫完也会变 locked，不能拿它判断用户意图）
+    private var userFocusLocked = false
+    private var subjectAreaObserver: NSObjectProtocol?
 
     /// 预览层（界面赋值，用于点按坐标换算）；赋值后重套方向/镜像，
     /// 否则预览层晚于 session 配置就绪时，前置方向角没人套。
@@ -268,6 +273,10 @@ final class CameraManager: NSObject, ObservableObject {
             self.refreshFlashSupport()
             self.refreshRotationCoordinator()
             self.applyConnectionSettings()
+            if let device = self.currentDevice {
+                self.observeSubjectAreaChanges(for: device)
+                self.resetFocusToCenterLocked(device: device, notifyUI: false)
+            }
             self.session.startRunning()
             DispatchQueue.main.async {
                 self.isRunning = self.session.isRunning
@@ -421,6 +430,11 @@ final class CameraManager: NSObject, ObservableObject {
             self.refreshFlashSupport()
             self.refreshRotationCoordinator()
             self.applyConnectionSettings()
+            // 切镜头（含同镜头换焦段/翻转）必须清旧对焦点与锁定，
+            // 重置中心连续对焦，并给新设备重挂场景变化监听；
+            // 放在 applyManualSettings 之前，手动曝光随后重新套上不被冲掉
+            self.observeSubjectAreaChanges(for: device)
+            self.resetFocusToCenterLocked(device: device, notifyUI: true)
             self.applyManualSettings()
             self.publishZoomState()
             DispatchQueue.main.async {
@@ -471,6 +485,8 @@ final class CameraManager: NSObject, ObservableObject {
         if frontLandscape { frontWideLandscape = frontWide }
         else { frontWidePortrait = frontWide }
         sessionQueue.async { [weak self] in self?.applyFrontZoom(animated: true) }
+        // 视野档变了，旧对焦点作废
+        resetFocusToCenter()
     }
 
     /// 广视野 = 设备最小变焦（方形传感器全视野）；窄视野 = 广的 1.25 倍
@@ -505,6 +521,8 @@ final class CameraManager: NSObject, ObservableObject {
             self.session.commitConfiguration()
             self.refreshFlashSupport()
             self.applyConnectionSettings()
+            // 构图比例变了，旧对焦点位置作废，重置中心连续对焦
+            self.resetFocusToCenterLocked(device: device, notifyUI: true)
             self.applyManualSettings()
             // 换 activeFormat 后重套广/窄档，防变焦被系统重置与图标脱节
             self.applyFrontZoom(animated: false)
@@ -659,19 +677,127 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: - 点按对焦
-    /// point 为取景器坐标系（0~1）的对焦点
-    func focus(at point: CGPoint) {
+    /// 传感器坐标钳制到 0~1（Apple 规定 focus/exposurePointOfInterest 坐标系）
+    private static func clampedDevicePoint(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
+    }
+
+    /// 取景框坐标换算成传感器坐标。优先用预览层官方换算（处理方向/镜像/裁切）；
+    /// 预览层还没就绪时按竖屏显示与横置传感器的对应关系手动换算，不用直除宽高
+    /// （直除会把点映射到错误位置，点哪都不对焦到哪）。
+    private func devicePoint(fromLayerPoint point: CGPoint, in size: CGSize) -> CGPoint {
+        if let previewLayer {
+            return Self.clampedDevicePoint(
+                previewLayer.captureDevicePointConverted(fromLayerPoint: point))
+        }
+        let w = max(size.width, 1), h = max(size.height, 1)
+        let displayX = isFrontCamera ? 1 - point.x / w : point.x / w
+        return Self.clampedDevicePoint(CGPoint(x: point.y / h, y: 1 - displayX))
+    }
+
+    /// 对焦通用配置（调用前必须已 lockForConfiguration）：
+    /// - 照片模式关平滑对焦，点按后立刻快速扫描，不慢慢滑过去；
+    /// - 对焦范围限制设为 none，微距贴近和长焦远摄都能全程搜焦，不残留旧限制；
+    /// - 开场景变化监测，画面大变时系统通知回来恢复中心连续对焦（原生同款）。
+    private func configureFocusCommon(_ device: AVCaptureDevice) {
+        if device.isSmoothAutoFocusSupported {
+            device.isSmoothAutoFocusEnabled = false
+        }
+        if device.isAutoFocusRangeRestrictionSupported {
+            device.autoFocusRangeRestriction = .none
+        }
+        device.isSubjectAreaChangeMonitoringEnabled = true
+    }
+
+    /// 监听当前设备的场景变化：没锁定时画面大变就恢复中心连续对焦/测光。
+    /// 换镜头后旧设备的监听必须摘掉、给新设备重挂，否则通知永远不来或来错设备。
+    private func observeSubjectAreaChanges(for device: AVCaptureDevice) {
+        if let subjectAreaObserver {
+            NotificationCenter.default.removeObserver(subjectAreaObserver)
+            self.subjectAreaObserver = nil
+        }
+        subjectAreaObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.subjectAreaDidChangeNotification,
+            object: device, queue: nil) { [weak self] _ in
+            guard let self, !self.userFocusLocked else { return }
+            self.sessionQueue.async { [weak self] in
+                // 只在点按扫描已停稳（系统转 locked）后才因场景大变重置，
+                // 扫描途中不打断，避免刚点按就被重置回中心
+                guard let self, !self.userFocusLocked,
+                      self.currentDevice === device,
+                      device.focusMode == .locked else { return }
+                self.resetFocusToCenterLocked(device: device, notifyUI: true)
+            }
+        }
+    }
+
+    /// 重置到中心连续对焦（必须在 sessionQueue 调用）：
+    /// 切镜头/翻转后旧镜头的对焦点、锁定状态、范围限制一律不清会残留，
+    /// 表现为每个焦段点按对焦都不灵。手动曝光时只重置对焦，不抢曝光。
+    private func resetFocusToCenterLocked(device: AVCaptureDevice, notifyUI: Bool) {
+        userFocusLocked = false
+        do {
+            try device.lockForConfiguration()
+            configureFocusCommon(device)
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            if !manualExposure {
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+            }
+            device.unlockForConfiguration()
+        } catch {
+            print("[Camera] 对焦重置失败: \(error)")
+        }
+        if notifyUI {
+            DispatchQueue.main.async { self.focusResetCounter += 1 }
+        }
+    }
+
+    /// 界面侧触发的对焦重置（前置横置/广窄切换后构图变了，旧对焦点作废）
+    func resetFocusToCenter() {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentDevice else { return }
+            self.resetFocusToCenterLocked(device: device, notifyUI: true)
+        }
+    }
+
+    /// 点按对焦（原生同款）：先设对焦点，再设 .autoFocus 做一次明确扫描
+    /// （Apple 文档：只设 focusPointOfInterest 不会触发对焦，必须再设 focusMode）。
+    /// 旧版设 .continuousAutoFocus，点按后只是换了个区域继续慢慢找，感知就是不好用。
+    /// 扫描完成后系统自动转 locked 保持，场景大变或下次点按再重新扫描。
+    /// 手动曝光时只对焦，绝不改曝光模式/测光点。
+    func focus(atLayerPoint point: CGPoint, in size: CGSize) {
+        let devicePoint = devicePoint(fromLayerPoint: point, in: size)
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            self.userFocusLocked = false
             do {
                 try device.lockForConfiguration()
+                self.configureFocusCommon(device)
                 if device.isFocusPointOfInterestSupported {
-                    device.focusPointOfInterest = point
+                    device.focusPointOfInterest = devicePoint
+                }
+                if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                } else if device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusMode = .continuousAutoFocus
                 }
-                if device.isExposurePointOfInterestSupported, !self.manualExposure {
-                    device.exposurePointOfInterest = point
-                    device.exposureMode = .continuousAutoExposure
+                if !self.manualExposure {
+                    if device.isExposurePointOfInterestSupported {
+                        device.exposurePointOfInterest = devicePoint
+                    }
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
                 }
                 device.unlockForConfiguration()
             } catch {
@@ -680,32 +806,43 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 点按对焦：取景框内坐标经预览层换算成传感器坐标
-    func focus(atLayerPoint point: CGPoint, in size: CGSize) {
-        let devicePoint = previewLayer?.captureDevicePointConverted(fromLayerPoint: point)
-            ?? CGPoint(x: point.x / max(size.width, 1), y: point.y / max(size.height, 1))
-        focus(at: devicePoint)
-    }
-
-    /// 长按锁定对焦与曝光（原生同款 AE/AF 锁定）
+    /// 长按锁定对焦与曝光（原生 AE/AF 锁定）：先对长按点做一次 autoFocus/autoExpose
+    /// 扫描，扫完系统自动转 locked 保持。旧版直接设 .locked，锁的是当前旧焦距，
+    /// 根本没对长按的点对焦。手动曝光时只锁对焦，不动曝光。
     func lockFocusExposure(atLayerPoint point: CGPoint, in size: CGSize) {
-        let devicePoint = previewLayer?.captureDevicePointConverted(fromLayerPoint: point)
-            ?? CGPoint(x: point.x / max(size.width, 1), y: point.y / max(size.height, 1))
+        let devicePoint = devicePoint(fromLayerPoint: point, in: size)
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentDevice else { return }
+            self.userFocusLocked = true
             do {
                 try device.lockForConfiguration()
+                self.configureFocusCommon(device)
                 if device.isFocusPointOfInterestSupported {
                     device.focusPointOfInterest = devicePoint
+                }
+                if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                } else if device.isFocusModeSupported(.locked) {
                     device.focusMode = .locked
                 }
-                if device.isExposurePointOfInterestSupported, !self.manualExposure {
-                    device.exposurePointOfInterest = devicePoint
-                    device.exposureMode = .locked
+                if !self.manualExposure {
+                    if device.isExposurePointOfInterestSupported {
+                        device.exposurePointOfInterest = devicePoint
+                    }
+                    if device.isExposureModeSupported(.autoExpose) {
+                        device.exposureMode = .autoExpose
+                    } else if device.isExposureModeSupported(.locked) {
+                        device.exposureMode = .locked
+                    }
                 }
                 device.unlockForConfiguration()
-                DispatchQueue.main.async { self.statusMessage = "已锁定对焦与曝光，点按取景框解锁" }
+                DispatchQueue.main.async {
+                    self.statusMessage = self.manualExposure
+                        ? "已锁定对焦，点按取景框解锁"
+                        : "已锁定对焦与曝光，点按取景框解锁"
+                }
             } catch {
+                self.userFocusLocked = false
                 print("[Camera] 锁定失败: \(error)")
             }
         }

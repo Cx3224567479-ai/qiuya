@@ -65,7 +65,6 @@ struct ContentView: View {
     @State private var selectedParam: ParamKind = .shutter
     @State private var activeDial: ParamKind? = nil
     @State private var lastDialTick: Int = -1
-    @State private var lastDialEnd: Date? = nil
     @State private var pinchBaseZoom: CGFloat? = nil
     @State private var burstCount = 0
     @State private var countdownTask: Task<Void, Never>? = nil
@@ -83,6 +82,19 @@ struct ContentView: View {
     @State private var showParams = true
     @State private var thumbScale: CGFloat = 1.0
     @State private var flipRotation: Double = 0
+    // 取景框统一手势状态：点按/长按锁定/上下滑共用一个 DragGesture，
+    // 不再多个手势互相抢（旧版点按、长按、滑动、捏合四路竞争，点击经常被吞）
+    @State private var vfPressActive = false
+    @State private var vfPressID = 0
+    @State private var vfLongFired = false
+    @State private var vfPressCancelled = false
+    @State private var vfTimerTask: Task<Void, Never>? = nil
+    @State private var pinchActive = false
+    // 参数按钮统一手势状态：点按切换、长按出拨盘共用一个 DragGesture
+    @State private var paramPressKind: ParamKind? = nil
+    @State private var paramPressID = 0
+    @State private var paramPressCancelled = false
+    @State private var paramTimerTask: Task<Void, Never>? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -154,6 +166,12 @@ struct ContentView: View {
             camera.aspectDidChange()
             camera.persistSettings()
         }
+        .onChange(of: camera.focusResetCounter) { _ in
+            // 切焦段/翻转/前置构图变化后，旧对焦框和锁定标记立即清掉
+            focusPoint = nil
+            focusLocked = false
+            focusFadeTask?.cancel()
+        }
     }
 
     // MARK: - 取景框：按宽高比定框，上下左右黑边放控件，所见即所得
@@ -172,7 +190,6 @@ struct ContentView: View {
                 .clipped()
                 .overlay { gridOverlay(width: width, height: height) }
                 .overlay { levelOverlay(width: width) }
-                .overlay { focusOverlay(width: width) }
                 .overlay {
                     // 快门帘幕感：按快门瞬间取景框黑闪一下（原生同款）
                     Color.black.opacity(shutterBlink ? 1 : 0)
@@ -184,8 +201,77 @@ struct ContentView: View {
                             .font(.system(size: 96, weight: .thin))
                             .foregroundColor(.white)
                             .shadow(radius: 8)
+                            .allowsHitTesting(false)
                     }
                 }
+                .contentShape(Rectangle())
+                // 统一手势：点按对焦 / 长按 0.6 秒锁定 / 上下滑展开收起参数条，
+                // 一个 DragGesture 内按时长和位移分流，不再多手势竞争吞点击
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            if !vfPressActive {
+                                vfPressActive = true
+                                vfLongFired = false
+                                vfPressCancelled = pinchActive
+                                vfPressID += 1
+                                let id = vfPressID
+                                let start = value.startLocation
+                                vfTimerTask?.cancel()
+                                vfTimerTask = Task {
+                                    try? await Task.sleep(nanoseconds: 600_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    await MainActor.run {
+                                        guard vfPressActive, vfPressID == id,
+                                              !pinchActive, !vfPressCancelled else { return }
+                                        vfLongFired = true
+                                        lockFocus(at: start, width: width, height: height)
+                                    }
+                                }
+                            }
+                            // 手指明显移动说明是滑动，不是长按，取消锁定计时
+                            if abs(value.translation.width) > 12
+                                || abs(value.translation.height) > 12 {
+                                vfTimerTask?.cancel()
+                            }
+                        }
+                        .onEnded { value in
+                            vfPressActive = false
+                            vfTimerTask?.cancel()
+                            // 长按已锁定、或这次按压被捏合接管，松手不再触发点按/滑动
+                            guard !vfLongFired, !vfPressCancelled, !pinchActive else { return }
+                            if value.translation.height < -40
+                                && abs(value.translation.width) < 60 {
+                                withAnimation(.easeOut(duration: 0.22)) { showParams = true }
+                            } else if value.translation.height > 40
+                                && abs(value.translation.width) < 60 {
+                                withAnimation(.easeOut(duration: 0.22)) { showParams = false }
+                            } else if abs(value.translation.width) < 12
+                                && abs(value.translation.height) < 12 {
+                                tapFocus(at: value.startLocation,
+                                         width: width, height: height)
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            // 捏合接管后取消这次单指按压，松手不误触对焦/滑动
+                            pinchActive = true
+                            vfPressCancelled = true
+                            vfTimerTask?.cancel()
+                            if pinchBaseZoom == nil { pinchBaseZoom = camera.deviceZoomFactor }
+                            let target = (pinchBaseZoom ?? 1) * value
+                            camera.setZoom(factor: min(max(target, camera.zoomRange.lowerBound),
+                                                       camera.zoomRange.upperBound))
+                        }
+                        .onEnded { _ in
+                            pinchActive = false
+                            pinchBaseZoom = nil
+                        }
+                )
+                // 对焦框/小太阳和前置两钮叠在手势层之上，按钮点击优先，不被取景手势抢
+                .overlay { focusOverlay(width: width) }
                 .overlay(alignment: .bottom) {
                     // 原生前置两圆钮在取景框内底部：扩/缩视野、横置/竖置
                     if camera.isFrontCamera {
@@ -211,66 +297,6 @@ struct ContentView: View {
                         .padding(.bottom, 12)
                     }
                 }
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onEnded { value in
-                    let location = value.startLocation
-                    // 拖动距离大的是滑控制栏手势，不当点按对焦
-                    guard abs(value.translation.width) < 12,
-                          abs(value.translation.height) < 12 else { return }
-                    focusPoint = location
-                    focusLocked = false
-                    // 原生对焦框动画：大框收缩定格，停留后淡出
-                    focusScale = 1.45
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
-                        focusScale = 1.0
-                    }
-                    focusFadeTask?.cancel()
-                    focusFadeTask = Task {
-                        try? await Task.sleep(nanoseconds: 1_600_000_000)
-                        guard !Task.isCancelled else { return }
-                        await MainActor.run {
-                            if !focusLocked { focusPoint = nil }
-                        }
-                    }
-                    camera.focus(atLayerPoint: location, in: CGSize(width: width, height: height))
-                })
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 40)
-                        .onEnded { value in
-                            // 原生：上滑展开控制栏，下滑收起
-                            if value.translation.height < -40 && abs(value.translation.width) < 60 {
-                                withAnimation(.easeOut(duration: 0.22)) { showParams = true }
-                            } else if value.translation.height > 40 && abs(value.translation.width) < 60 {
-                                withAnimation(.easeOut(duration: 0.22)) { showParams = false }
-                            }
-                        }
-                )
-                .gesture(
-                    LongPressGesture(minimumDuration: 0.6)
-                        .sequenced(before: DragGesture(minimumDistance: 0))
-                        .onEnded { value in
-                            if case .second(true, let drag) = value, let drag {
-                                focusPoint = drag.location
-                                focusLocked = true
-                                focusFadeTask?.cancel()
-                                focusScale = 1.0
-                                camera.lockFocusExposure(
-                                    atLayerPoint: drag.location,
-                                    in: CGSize(width: width, height: height))
-                            }
-                        }
-                )
-                .gesture(
-                    MagnificationGesture()
-                        .onChanged { value in
-                            // 以手势开始时设备实际变焦为基数，钳到设备可用范围
-                            if pinchBaseZoom == nil { pinchBaseZoom = camera.deviceZoomFactor }
-                            let target = (pinchBaseZoom ?? 1) * value
-                            camera.setZoom(factor: min(max(target, camera.zoomRange.lowerBound),
-                                                       camera.zoomRange.upperBound))
-                        }
-                        .onEnded { _ in pinchBaseZoom = nil }
-                )
             } else {
                 VStack(spacing: 12) {
                     Text("需要相机权限").foregroundColor(.white)
@@ -300,6 +326,42 @@ struct ContentView: View {
             .allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 点按对焦：对焦框动画 + 一次性扫描；点按同时解锁长按锁定
+    private func tapFocus(at location: CGPoint, width: CGFloat, height: CGFloat) {
+        focusPoint = location
+        focusLocked = false
+        focusScale = 1.45
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+            focusScale = 1.0
+        }
+        focusFadeTask?.cancel()
+        focusFadeTask = Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if !focusLocked { focusPoint = nil }
+            }
+        }
+        camera.focus(atLayerPoint: location, in: CGSize(width: width, height: height))
+    }
+
+    /// 长按锁定：对焦框常驻，点按取景框解锁
+    private func lockFocus(at location: CGPoint, width: CGFloat, height: CGFloat) {
+        focusPoint = location
+        focusLocked = true
+        focusFadeTask?.cancel()
+        focusScale = 1.0
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        camera.lockFocusExposure(atLayerPoint: location,
+                                 in: CGSize(width: width, height: height))
+    }
+
+    private func clearFocusUI() {
+        focusPoint = nil
+        focusLocked = false
+        focusFadeTask?.cancel()
     }
 
     @ViewBuilder
@@ -341,6 +403,7 @@ struct ContentView: View {
                     .stroke(Color.yellow, lineWidth: 1.5)
                     .frame(width: 72, height: 72)
                     .scaleEffect(focusScale)
+                    .allowsHitTesting(false)
                     .overlay(alignment: .top) {
                         if focusLocked {
                             Text(camera.manualExposure ? "自动对焦锁定" : "自动曝光/自动对焦锁定")
@@ -399,11 +462,12 @@ struct ContentView: View {
                         .font(.caption.bold()).foregroundColor(.white)
                 }
                 .padding(.horizontal, 14)
-                .frame(minWidth: 76, minHeight: 48)
+                .frame(minWidth: 76, minHeight: 54)
                 .background(Color.white.opacity(showFormatPicker ? 0.32 : 0.18))
                 .cornerRadius(18)
                 .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
             if camera.livePhotoAllowedNow && camera.livePhotoSupported {
                 topIcon(camera.livePhotoOn ? "livephoto" : "livephoto.slash",
@@ -420,13 +484,15 @@ struct ContentView: View {
             // 宽高比循环：4:3 -> 1:1 -> 16:9（原生同款）
             if !camera.format.isProRAW {
                 Button {
+                    clearFocusUI()
                     camera.aspect = camera.aspect.next
                 } label: {
                     Text(camera.aspect.rawValue)
                         .font(.footnote.bold()).foregroundColor(.white)
-                        .frame(minWidth: 48, minHeight: 48)
+                        .frame(minWidth: 48, minHeight: 54)
                         .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
             // 计时器循环：关 -> 3s -> 10s（原生同款）
             Button {
@@ -443,9 +509,10 @@ struct ContentView: View {
                             .offset(y: 14)
                     }
                 }
-                .frame(minWidth: 48, minHeight: 48)
+                .frame(minWidth: 48, minHeight: 54)
                 .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             topIcon("grid", color: showGrid ? .yellow : .white) { showGrid.toggle() }
             topIcon("level", color: showLevel ? .yellow : .white) { showLevel.toggle() }
 
@@ -460,9 +527,10 @@ struct ContentView: View {
             Image(systemName: name)
                 .font(.body)
                 .foregroundColor(color)
-                .frame(minWidth: 48, minHeight: 48)
+                .frame(minWidth: 48, minHeight: 54)
                 .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 格式选择面板（自定义大按钮，整行可点，替代系统 Menu）
@@ -565,14 +633,16 @@ struct ContentView: View {
                 // 微距钮（切超广角近拍，无超广角的机型藏起来）
                 if camera.availableLenses.contains(.ultraWide) {
                 Button {
+                    clearFocusUI()
                     camera.switchLens(to: .ultraWide, zoom: 1)
                     camera.statusMessage = "微距：已切超广角，贴近主体拍"
                 } label: {
                     Image(systemName: "camera.macro")
                         .foregroundColor(camera.lens == .ultraWide ? .yellow : .white)
-                        .frame(width: 48, height: 48)
+                        .frame(width: 52, height: 52)
                         .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("微距")
                 }
             }
@@ -594,28 +664,38 @@ struct ContentView: View {
 
     private func lensButton(_ text: String, active: Bool,
                             action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            clearFocusUI()
+            action()
+        } label: {
             Text(text)
                 .font(active ? .footnote.bold() : .caption.bold())
                 .foregroundColor(active ? .yellow : .white)
                 .frame(width: 48, height: 48)
                 .background(Color.white.opacity(active ? 0.22 : 0.12))
                 .clipShape(Circle())
-                .contentShape(Circle())
+                .frame(width: 52, height: 52)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     private func frontButton(_ icon: String, active: Bool,
                              action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            clearFocusUI()
+            action()
+        } label: {
             Image(systemName: icon)
                 .font(.body.bold())
                 .foregroundColor(active ? .yellow : .white)
                 .frame(width: 48, height: 48)
                 .background(Color.black.opacity(0.55))
                 .clipShape(Circle())
-                .contentShape(Circle())
+                .frame(width: 56, height: 56)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 手动参数条（五按钮各自长按出半圆拨盘，仿苹果弧形调节）
@@ -628,7 +708,7 @@ struct ContentView: View {
                     ForEach(Array(ParamKind.allCases.enumerated()), id: \.element) { index, kind in
                         paramButton(kind: kind, index: index,
                                     buttonWidth: buttonWidth, barWidth: geo.size.width)
-                            .frame(width: buttonWidth, height: 48)
+                            .frame(width: buttonWidth, height: 56)
                     }
                 }
                 .coordinateSpace(name: "paramBar")
@@ -670,48 +750,78 @@ struct ContentView: View {
         .background(Color.white.opacity(isActive ? 0.24 : (selectedParam == kind ? 0.16 : 0.07)))
         .cornerRadius(10)
         .contentShape(Rectangle())
-        .onTapGesture {
-            // 长按拨盘刚松手时不误触点按
-            if let end = lastDialEnd, Date().timeIntervalSince(end) < 0.4 { return }
-            selectedParam = kind
-            switch kind {
-            case .exposure:
-                camera.setManualExposure(!camera.manualExposure)
-            case .whiteBalance:
-                camera.setManualWhiteBalance(!camera.manualWhiteBalance)
-            default:
-                camera.statusMessage = "长按\(kind.rawValue)按钮，沿半圆拖动调节"
-            }
-        }
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.35)
-                .sequenced(before: DragGesture(minimumDistance: 0,
-                                                coordinateSpace: .named("paramBar")))
+        // 统一手势：点按切换手动/自动，长按 0.35 秒出半圆拨盘拖动调节。
+        // 旧版 onTapGesture + simultaneous 长按序列互相抢，点按经常不生效；
+        // 快门/ISO/色温点按还只弹提示不切换功能，用户感知就是按钮坏了。
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("paramBar"))
                 .onChanged { value in
-                    if case .second(true, let drag) = value {
-                        if activeDial != kind {
-                            withAnimation(.easeOut(duration: 0.18)) { activeDial = kind }
-                            selectedParam = kind
-                            lastDialTick = -1
-                            dialStartFraction = nil
-                            dialStartAngle = nil
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    if activeDial == kind {
+                        updateDial(kind: kind, index: index, buttonWidth: buttonWidth,
+                                   barWidth: barWidth, location: value.location)
+                        return
+                    }
+                    if paramPressKind != kind {
+                        paramPressKind = kind
+                        paramPressCancelled = false
+                        paramPressID += 1
+                        let id = paramPressID
+                        paramTimerTask?.cancel()
+                        paramTimerTask = Task {
+                            try? await Task.sleep(nanoseconds: 350_000_000)
+                            guard !Task.isCancelled else { return }
+                            await MainActor.run {
+                                guard paramPressKind == kind, paramPressID == id,
+                                      !paramPressCancelled, activeDial == nil else { return }
+                                withAnimation(.easeOut(duration: 0.18)) { activeDial = kind }
+                                selectedParam = kind
+                                lastDialTick = -1
+                                dialStartFraction = nil
+                                dialStartAngle = nil
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            }
                         }
-                        if let drag {
-                            updateDial(kind: kind, index: index, buttonWidth: buttonWidth,
-                                       barWidth: barWidth, location: drag.location)
-                        }
+                    } else if abs(value.translation.width) > 18
+                        || abs(value.translation.height) > 18 {
+                        // 还没长按够就明显移动：这次既不算点按也不出拨盘
+                        paramPressCancelled = true
+                        paramTimerTask?.cancel()
                     }
                 }
-                .onEnded { _ in
+                .onEnded { value in
+                    paramTimerTask?.cancel()
                     if activeDial == kind {
+                        // 拨盘松手只关拨盘，绝不顺带触发点按切换
                         withAnimation(.easeIn(duration: 0.15)) { activeDial = nil }
-                        lastDialEnd = Date()
                         dialStartFraction = nil
                         dialStartAngle = nil
+                    } else if paramPressKind == kind, !paramPressCancelled,
+                              abs(value.translation.width) < 18,
+                              abs(value.translation.height) < 18 {
+                        tapParam(kind)
                     }
+                    if paramPressKind == kind { paramPressKind = nil }
+                    paramPressCancelled = false
                 }
         )
+    }
+
+    /// 参数按钮点按：一致切换对应组的手动/自动，立刻生效并有状态反馈。
+    /// 快门/ISO/曝光同属手动曝光组，色温/白平衡同属手动白平衡组；
+    /// 调具体数值仍是长按半圆拨盘。
+    private func tapParam(_ kind: ParamKind) {
+        selectedParam = kind
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        switch kind {
+        case .shutter, .iso, .exposure:
+            camera.setManualExposure(!camera.manualExposure)
+            camera.statusMessage = camera.manualExposure
+                ? "手动曝光开，长按快门/ISO 沿半圆调节" : "自动曝光"
+        case .temperature, .whiteBalance:
+            camera.setManualWhiteBalance(!camera.manualWhiteBalance)
+            camera.statusMessage = camera.manualWhiteBalance
+                ? "手动白平衡开，长按色温沿半圆调节" : "自动白平衡"
+        }
     }
 
     /// 手指在半圆弧上的角度换算成 0...1（左最小、右最大）
@@ -921,9 +1031,10 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8)
                     .stroke(Color.white.opacity(0.6), lineWidth: 1))
+                .frame(width: 72, height: 72)
                 .contentShape(Rectangle())
             }
-            .frame(width: 72, height: 72)
+            .buttonStyle(.plain)
 
             Spacer()
             // 快门：点按拍一张，长按连拍（原生同款手势）
@@ -995,9 +1106,10 @@ struct ContentView: View {
                     .frame(width: 56, height: 56)
                     .background(Color.white.opacity(0.16))
                     .clipShape(Circle())
-                    .contentShape(Circle())
+                    .frame(width: 72, height: 72)
+                    .contentShape(Rectangle())
             }
-            .frame(width: 72, height: 72)
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 26)
         .overlay(alignment: .bottom) {
