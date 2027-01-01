@@ -1,0 +1,57 @@
+name: Build Music unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "MusicApp/**"
+      - ".github/workflows/build-music-ipa.yml"
+
+concurrency:
+  group: build-music-ipa
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: MusicApp
+        run: xcodegen generate
+      - name: Build (unsigned)
+        working-directory: MusicApp
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project MusicApp.xcodeproj \
+            -scheme MusicApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build.log || { grep -E "error:" build.log | head -30 | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+      - name: Package IPA
+        working-directory: MusicApp
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/MusicApp.app Payload/
+          zip -r LenoMusic-unsigned.ipa Payload
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LenoMusic-unsigned-ipa
+          path: MusicApp/LenoMusic-unsigned.ipa
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete music-latest --yes --cleanup-tag || true
+          gh release create music-latest MusicApp/LenoMusic-unsigned.ipa --title "LenoMusic 最新版" --notes "LiveContainer 导入安装"

@@ -4,6 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore:
+      - "MusicApp/**"
+      - ".github/workflows/build-music-ipa.yml"
 
 concurrency:
   group: build-ipa

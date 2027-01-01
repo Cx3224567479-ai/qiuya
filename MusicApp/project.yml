@@ -1,0 +1,33 @@
+name: MusicApp
+options:
+  bundleIdPrefix: com.qiuya
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  MusicApp:
+    type: application
+    platform: iOS
+    sources:
+      - MusicApp
+    resources:
+      - MusicApp/Assets.xcassets
+    info:
+      path: MusicApp/Info.plist
+      properties:
+        CFBundleDisplayName: LenoMusic
+        UILaunchStoryboardName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiresFullScreen: true
+        UIBackgroundModes:
+          - audio
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.qiuya.lenomusic
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
